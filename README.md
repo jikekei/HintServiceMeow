@@ -40,7 +40,7 @@ Here are some useful resources to get you started:
 ### 1. Why doesn't the plugin work?
 - Ensure that **HintServiceMeow** is installed correctly.
 - Check if any other plugins conflict with **HintServiceMeow**.
-- Review any errors that occur when activating plugins.
+- Review any errors that occur when activating plugins..
 
 ### 2. Why do hints overlap with each other?
 - This might happen when multiple plugins place hints in the same position. You can adjust the UI position in each plugin's configuration file. 
