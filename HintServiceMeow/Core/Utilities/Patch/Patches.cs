@@ -23,7 +23,7 @@
 
                 if (hint is TextHint textHint && ReferenceHub.TryGetHubNetID(__instance.connectionToClient.identity.netId, out ReferenceHub referenceHub))
                 {
-                    string assemblyName = Assembly.GetCallingAssembly().FullName;
+                    string assemblyName = PlayerDisplay.GetCachedAssemblyName(Assembly.GetCallingAssembly());
                     string content = TextGetter(textHint);
                     float duration = textHint.DurationScalar;
                     PlayerDisplay.Get(referenceHub).ShowCompatibilityHint(assemblyName, content, duration);
@@ -44,7 +44,7 @@
                 if (!Plugin.Instance.Config.UseHintCompatibilityAdapter)
                     return false;
 
-                string assemblyName = Assembly.GetCallingAssembly().FullName;
+                string assemblyName = PlayerDisplay.GetCachedAssemblyName(Assembly.GetCallingAssembly());
                 __instance.GetPlayerDisplay().ShowCompatibilityHint(assemblyName, text, duration);
             }
             catch (Exception ex)
@@ -63,7 +63,7 @@
                 if (!Plugin.Instance.Config.UseHintCompatibilityAdapter)
                     return false;
 
-                string assemblyName = Assembly.GetCallingAssembly().FullName;
+                string assemblyName = PlayerDisplay.GetCachedAssemblyName(Assembly.GetCallingAssembly());
                 __instance.GetPlayerDisplay().ShowCompatibilityHint(assemblyName, text, duration);
             }
             catch (Exception ex)
@@ -83,7 +83,7 @@
                 if (!Plugin.Instance.Config.UseHintCompatibilityAdapter)
                     return false;
 
-                string assemblyName = Assembly.GetCallingAssembly().FullName;
+                string assemblyName = PlayerDisplay.GetCachedAssemblyName(Assembly.GetCallingAssembly());
                 __instance.GetPlayerDisplay().ShowCompatibilityHint(assemblyName, message, duration);
             }
             catch (Exception ex)
@@ -105,7 +105,7 @@
                 if (!hint.Show)
                     return false;
 
-                string assemblyName = Assembly.GetCallingAssembly().FullName;
+                string assemblyName = PlayerDisplay.GetCachedAssemblyName(Assembly.GetCallingAssembly());
                 __instance.GetPlayerDisplay().ShowCompatibilityHint(assemblyName, hint.Content, hint.Duration);
             }
             catch (Exception ex)

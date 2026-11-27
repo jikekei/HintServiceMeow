@@ -2,8 +2,6 @@ namespace HintServiceMeow.Core.Extension
 {
     using System;
     using System.Runtime.CompilerServices;
-    using System.Threading;
-    using System.Threading.Tasks;
     using HintServiceMeow.Core.Models.Hints;
     using HintServiceMeow.Core.Utilities;
 
@@ -12,9 +10,7 @@ namespace HintServiceMeow.Core.Extension
     /// </summary>
     public static class PlayerDisplayExtension
     {
-        private static readonly object DictLock = new object();
-
-        private static readonly ConditionalWeakTable<PlayerDisplay, ConditionalWeakTable<AbstractHint, CancellationTokenSource>> RemoveTimers = new();
+        private static readonly ConditionalWeakTable<PlayerDisplay, ConditionalWeakTable<AbstractHint, RemoveTimerEntry>> RemoveTimers = new();
 
         /// <summary>
         /// Remove a hint after a delay. If a removal task is in progress, it will be reset.
@@ -24,51 +20,52 @@ namespace HintServiceMeow.Core.Extension
         /// <param name="delay">How long until the hint is removed.</param>
         public static void RemoveAfter(this PlayerDisplay playerDisplay, AbstractHint hint, float delay)
         {
-            lock (DictLock)
+            if (playerDisplay is null)
+                throw new ArgumentNullException(nameof(playerDisplay));
+            if (hint is null)
+                throw new ArgumentNullException(nameof(hint));
+            if (playerDisplay.IsDestructed)
+                return;
+
+            ConditionalWeakTable<AbstractHint, RemoveTimerEntry> hintTable = RemoveTimers.GetOrCreateValue(playerDisplay);
+            if (!hintTable.TryGetValue(hint, out RemoveTimerEntry? entry))
             {
-                if (!RemoveTimers.TryGetValue(playerDisplay, out ConditionalWeakTable<AbstractHint, CancellationTokenSource> hintDict))
+                entry = new RemoveTimerEntry(playerDisplay, hint);
+                try
                 {
-                    hintDict = new ConditionalWeakTable<AbstractHint, CancellationTokenSource>();
-
-                    RemoveTimers.Add(playerDisplay, hintDict);
+                    hintTable.Add(hint, entry);
                 }
-
-                if (hintDict.TryGetValue(hint, out CancellationTokenSource oldToke))
+                catch (ArgumentException)
                 {
-                    oldToke.Cancel();
-                    oldToke.Dispose();
-                    hintDict.Remove(hint);
+                    // Another thread added an entry concurrently; reuse it
+                    if (!hintTable.TryGetValue(hint, out entry))
+                        return;
                 }
-
-                var cts = new CancellationTokenSource();
-                hintDict.Add(hint, cts);
-
-                _ = RemoveAfterAsync(playerDisplay, hint, delay, cts.Token);
             }
+
+            long dueTimestamp = delay <= 0f
+                ? GlobalScheduleEngine.GetTimestamp()
+                : GlobalScheduleEngine.GetTimestamp() + GlobalScheduleEngine.SecondsToStopwatchTicks(delay);
+
+            GlobalScheduleEngine.Instance.ScheduleOrUpdate(entry, dueTimestamp);
         }
 
-        private static async Task RemoveAfterAsync(PlayerDisplay pd, AbstractHint hint, float delay, CancellationToken token)
+        private sealed class RemoveTimerEntry(PlayerDisplay playerDisplay, AbstractHint hint) : GlobalScheduleEngine.IScheduledEntry
         {
-            try
+            private readonly WeakReference<PlayerDisplay> displayRef = new(playerDisplay);
+            private readonly WeakReference<AbstractHint> hintRef = new(hint);
+
+            public int HeapIndex { get; set; } = -1;
+
+            public long DueTimestamp { get; set; }
+
+            public void ExecuteScheduled()
             {
-                await Task.Delay(TimeSpan.FromSeconds(delay), token);
-                pd.InternalRemoveHint(null, hint);
-            }
-            catch (OperationCanceledException)
-            {
-                // Task was cancelled, do nothing
-            }
-            finally
-            {
-                lock (DictLock)
+                if (displayRef.TryGetTarget(out PlayerDisplay? pd)
+                    && !pd.IsDestructed
+                    && hintRef.TryGetTarget(out AbstractHint? target))
                 {
-                    if (RemoveTimers.TryGetValue(pd, out var hintDict)
-                        && hintDict.TryGetValue(hint, out var current)
-                        && current.Token == token)
-                    {
-                        current.Dispose();
-                        hintDict.Remove(hint);
-                    }
+                    pd.InternalRemoveHint(null, target);
                 }
             }
         }

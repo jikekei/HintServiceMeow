@@ -1,12 +1,13 @@
 namespace HintServiceMeow.Core.Utilities
 {
     using System;
+    using System.Collections.Concurrent;
     using System.Collections.Generic;
     using System.Collections.Specialized;
     using System.ComponentModel;
-    using System.Linq;
     using System.Reflection;
-    using System.Threading.Tasks;
+    using System.Runtime.CompilerServices;
+    using System.Threading;
     using HintServiceMeow.Core.Enum;
     using HintServiceMeow.Core.Extension;
     using HintServiceMeow.Core.Interface;
@@ -22,29 +23,43 @@ namespace HintServiceMeow.Core.Utilities
     /// </summary>
     public class PlayerDisplay : IPlayerDisplay, IDestructible
     {
-        private static readonly HashSet<PlayerDisplay> PlayerDisplayList = [];
-        private static readonly object PlayerDisplayListLock = new();
+        private static readonly TimeSpan PeriodicRefreshInterval = TimeSpan.FromSeconds(5);
+        private static readonly long PeriodicRefreshTicks = GlobalScheduleEngine.TimeSpanToStopwatchTicks(PeriodicRefreshInterval);
+        private static readonly long ErrorBackoffTicks = GlobalScheduleEngine.SecondsToStopwatchTicks(1.0);
+        private static readonly ConcurrentDictionary<Assembly, string> AssemblyNameCache = new();
+        private static readonly ConcurrentDictionary<Type, bool> HintTypeOverridesTryUpdateCache = new();
 
         private readonly List<IDisplayOutput> displayOutputs = [];
+        private readonly object displayOutputsLock = new();
+
+        private readonly List<AbstractHint> tickUpdateHints = [];
+        private readonly object tickUpdateHintsLock = new();
 
         private readonly IPlayerContext playerContext; // Initialize in constructor
         private readonly HintCollection hintCollection = new();
         private readonly ITaskScheduler updateScheduler; // Initialize in constructor
+        private readonly TaskScheduler? concreteUpdateScheduler;
+        private readonly bool usesSharedTicker;
 
-        private readonly object displayOutputsLock = new();
-        private readonly object currentParserTaskLock = new();
+        private readonly Action parseWorkAction;
+        private readonly Action dispatchSendAction;
+        private readonly UpdateAvailableEventArg cachedUpdateArg;
+
+        private volatile IDisplayOutput[] displayOutputsSnapshot = Array.Empty<IDisplayOutput>();
+        private volatile AbstractHint[] tickUpdateHintsSnapshot = Array.Empty<AbstractHint>();
 
         private IHintParser hintParser = new HintParser();
         private ICompatibilityAdaptor adapter; // Initialize in constructor
 
         private IMainThreadDispatcher mainThreadDispatcher = new UnityMainThreadDispatcher();
 
-        private ICoroutine coroutine; // Initialize in constructor
-        private ICoroutineRunner coroutineRunner = new UnityCoroutineRunner();
+        private ICoroutine? coroutine;
+        private ICoroutineRunner? coroutineRunner;
 
-        private Task? currentParserTask;
-
-        private volatile bool isDestructed = false;
+        private int isParsing;
+        private string? pendingRichText;
+        private long errorBackoffUntilTimestamp;
+        private volatile bool isDestructed;
 
         internal PlayerDisplay(
             IPlayerContext playerContext,
@@ -64,36 +79,40 @@ namespace HintServiceMeow.Core.Utilities
             if (hintParser != null)
                 this.hintParser = hintParser;
             if (displayOutputs != null)
-                this.displayOutputs = displayOutputs.ToList();
+            {
+                this.displayOutputs = new List<IDisplayOutput>(displayOutputs);
+                this.displayOutputsSnapshot = this.displayOutputs.Count == 0 ? Array.Empty<IDisplayOutput>() : this.displayOutputs.ToArray();
+            }
+
             if (dispatcher != null)
                 this.mainThreadDispatcher = dispatcher;
-            if (coroutineRunner != null)
-                this.coroutineRunner = coroutineRunner;
+
+            cachedUpdateArg = new UpdateAvailableEventArg(this);
+            parseWorkAction = ExecuteParseWork;
+            dispatchSendAction = ExecuteMainThreadSend;
 
             adapter = adaptor ?? new CompatibilityAdaptor(this); // Default compatibility adaptor
             this.updateScheduler = updateScheduler ?? new TaskScheduler(); // Default task scheduler with zero interval
+            this.concreteUpdateScheduler = this.updateScheduler as TaskScheduler;
 
             // When collection changed, update the content on player's screen
             this.hintCollection.CollectionChanged += OnCollectionChanged;
 
-            // Initialize update scheduler. Make update scheduler wait for a cycle when the previous parper is still running. Set action of the scheduler to start parser task.
+            // Initialize update scheduler. Make update scheduler wait for a cycle when the previous parser is still running.
             this.updateScheduler.InvokeUntilSuccess = true;
-            this.updateScheduler.Start(TimeSpan.Zero, () =>
+            this.updateScheduler.Start(TimeSpan.Zero, OnSchedulerTick);
+
+            // Production uses a single shared MEC coroutine across all PlayerDisplays; injected runners (tests) run per-instance
+            if (coroutineRunner != null)
             {
-                lock (currentParserTaskLock)
-                {
-                    if (currentParserTask != null)
-                        return false; // If a parser task is already running, wait till next cycle to update
-                }
-
-                this.updateScheduler.Pause(); // Pause action until the parser task is finishing
-                StartParserTask();
-
-                return true; // Success
-            });
-
-            // Start the main coroutine on main thread
-            coroutine = this.coroutineRunner.StartCoroutine(CoroutineMethod());
+                this.coroutineRunner = coroutineRunner;
+                this.coroutine = this.coroutineRunner.StartCoroutine(CoroutineMethod());
+            }
+            else
+            {
+                this.usesSharedTicker = true;
+                PlayerDisplayTickManager.Register(this);
+            }
         }
 
         private PlayerDisplay(ReferenceHub referenceHub)
@@ -106,7 +125,7 @@ namespace HintServiceMeow.Core.Utilities
             if (referenceHub.IsHost)
                 return;
 
-            displayOutputs.Add(new ScpslDisplayOutput(referenceHub.connectionToClient));
+            AddDisplayOutput(new ScpslDisplayOutput(referenceHub.connectionToClient));
         }
 
         /// <summary>
@@ -131,8 +150,8 @@ namespace HintServiceMeow.Core.Utilities
         /// <exception cref="ArgumentNullException">Thrown when the assigned value is <see langword="null"/>.</exception>
         public IHintParser HintParser
         {
-            get => hintParser;
-            set => hintParser = value ?? throw new ArgumentNullException(nameof(value));
+            get => Volatile.Read(ref hintParser);
+            set => Volatile.Write(ref hintParser, value ?? throw new ArgumentNullException(nameof(value)));
         }
 
         /// <summary>
@@ -141,9 +160,11 @@ namespace HintServiceMeow.Core.Utilities
         /// <exception cref="ArgumentNullException">Thrown when the assigned value is <see langword="null"/>.</exception>
         public ICompatibilityAdaptor CompatibilityAdaptor
         {
-            get => adapter;
-            set => adapter = value ?? throw new ArgumentNullException(nameof(value));
+            get => Volatile.Read(ref adapter);
+            set => Volatile.Write(ref adapter, value ?? throw new ArgumentNullException(nameof(value)));
         }
+
+        internal bool IsDestructed => isDestructed;
 
         /// <summary>
         /// Gets or creates the <see cref="PlayerDisplay"/> instance for the specified reference hub.
@@ -156,22 +177,10 @@ namespace HintServiceMeow.Core.Utilities
             if (referenceHub is null)
                 throw new ArgumentNullException(nameof(referenceHub));
 
-            lock (PlayerDisplayListLock)
-            {
-                foreach (PlayerDisplay playerDisplay in PlayerDisplayList)
-                {
-                    if (playerDisplay.playerContext is ReferenceHubContext referenceHubContext
-                        && referenceHubContext.ReferenceHub == referenceHub)
-                    {
-                        return playerDisplay;
-                    }
-                }
+            if (ReferenceHubRegistry.Map.TryGetValue(referenceHub, out PlayerDisplay? existing))
+                return existing;
 
-                // Create new one if not found.
-                PlayerDisplay newPlayerDisplay = new(referenceHub);
-                PlayerDisplayList.Add(newPlayerDisplay);
-                return newPlayerDisplay;
-            }
+            return ReferenceHubRegistry.Map.GetOrAdd(referenceHub, static hub => new PlayerDisplay(hub));
         }
 
         /// <summary>
@@ -233,6 +242,7 @@ namespace HintServiceMeow.Core.Utilities
             lock (displayOutputsLock)
             {
                 displayOutputs.Add(output);
+                displayOutputsSnapshot = displayOutputs.ToArray();
             }
         }
 
@@ -244,7 +254,8 @@ namespace HintServiceMeow.Core.Utilities
         {
             lock (displayOutputsLock)
             {
-                displayOutputs.Remove(output);
+                if (displayOutputs.Remove(output))
+                    displayOutputsSnapshot = displayOutputs.Count == 0 ? Array.Empty<IDisplayOutput>() : displayOutputs.ToArray();
             }
         }
 
@@ -257,7 +268,8 @@ namespace HintServiceMeow.Core.Utilities
         {
             lock (displayOutputsLock)
             {
-                displayOutputs.RemoveAll(x => x is T);
+                if (displayOutputs.RemoveAll(static x => x is T) > 0)
+                    displayOutputsSnapshot = displayOutputs.Count == 0 ? Array.Empty<IDisplayOutput>() : displayOutputs.ToArray();
             }
         }
 
@@ -270,7 +282,7 @@ namespace HintServiceMeow.Core.Utilities
             if (hint is null)
                 return;
 
-            InternalAddHint(Assembly.GetCallingAssembly().FullName, hint);
+            InternalAddHint(GetCachedAssemblyName(Assembly.GetCallingAssembly()), hint);
         }
 
         /// <summary>
@@ -282,12 +294,8 @@ namespace HintServiceMeow.Core.Utilities
             if (hints is null)
                 return;
 
-            string groupName = Assembly.GetCallingAssembly().FullName;
-
-            foreach (AbstractHint hint in hints)
-            {
-                InternalAddHint(groupName, hint);
-            }
+            string groupName = GetCachedAssemblyName(Assembly.GetCallingAssembly());
+            InternalAddHints(groupName, hints);
         }
 
         /// <summary>
@@ -299,11 +307,15 @@ namespace HintServiceMeow.Core.Utilities
             if (hints is null || hints.Length == 0)
                 return;
 
-            string groupName = Assembly.GetCallingAssembly().FullName;
-            foreach (AbstractHint hint in hints)
+            string groupName = GetCachedAssemblyName(Assembly.GetCallingAssembly());
+            if (hints.Length == 1)
             {
-                InternalAddHint(groupName, hint);
+                if (hints[0] is not null)
+                    InternalAddHint(groupName, hints[0]);
+                return;
             }
+
+            InternalAddHints(groupName, hints);
         }
 
         /// <summary>
@@ -330,7 +342,7 @@ namespace HintServiceMeow.Core.Utilities
             if (hint is null)
                 return;
 
-            string groupName = Assembly.GetCallingAssembly().FullName;
+            string groupName = GetCachedAssemblyName(Assembly.GetCallingAssembly());
 
             this.InternalAddHint(groupName, hint);
 
@@ -356,7 +368,7 @@ namespace HintServiceMeow.Core.Utilities
             if (hints is null)
                 return;
 
-            string groupName = Assembly.GetCallingAssembly().FullName;
+            string groupName = GetCachedAssemblyName(Assembly.GetCallingAssembly());
 
             foreach (AbstractHint hint in hints)
             {
@@ -383,7 +395,7 @@ namespace HintServiceMeow.Core.Utilities
             if (hint is null)
                 return;
 
-            InternalRemoveHint(Assembly.GetCallingAssembly().FullName, hint);
+            InternalRemoveHint(GetCachedAssemblyName(Assembly.GetCallingAssembly()), hint);
         }
 
         /// <summary>
@@ -395,11 +407,8 @@ namespace HintServiceMeow.Core.Utilities
             if (hints is null)
                 return;
 
-            string groupName = Assembly.GetCallingAssembly().FullName;
-            foreach (AbstractHint hint in hints)
-            {
-                InternalRemoveHint(groupName, hint);
-            }
+            string groupName = GetCachedAssemblyName(Assembly.GetCallingAssembly());
+            InternalRemoveHints(groupName, hints);
         }
 
         /// <summary>
@@ -411,11 +420,15 @@ namespace HintServiceMeow.Core.Utilities
             if (hints is null || hints.Length == 0)
                 return;
 
-            string groupName = Assembly.GetCallingAssembly().FullName;
-            foreach (AbstractHint hint in hints)
+            string groupName = GetCachedAssemblyName(Assembly.GetCallingAssembly());
+            if (hints.Length == 1)
             {
-                InternalRemoveHint(groupName, hint);
+                if (hints[0] is not null)
+                    InternalRemoveHint(groupName, hints[0]);
+                return;
             }
+
+            InternalRemoveHints(groupName, hints);
         }
 
         /// <summary>
@@ -442,10 +455,10 @@ namespace HintServiceMeow.Core.Utilities
             if (id is null)
                 throw new ArgumentNullException(nameof(id));
 
-            if (id == string.Empty)
+            if (id.Length == 0)
                 throw new ArgumentException("A empty string had been passed to RemoveHint");
 
-            InternalRemoveHint(Assembly.GetCallingAssembly().FullName, id);
+            InternalRemoveHint(GetCachedAssemblyName(Assembly.GetCallingAssembly()), id);
         }
 
         /// <summary>
@@ -454,7 +467,7 @@ namespace HintServiceMeow.Core.Utilities
         /// <param name="id">The unique identifier of the hint to remove.</param>
         public void RemoveHint(Guid id)
         {
-            InternalRemoveHint(Assembly.GetCallingAssembly().FullName, id);
+            InternalRemoveHint(GetCachedAssemblyName(Assembly.GetCallingAssembly()), id);
         }
 
         /// <summary>
@@ -462,7 +475,7 @@ namespace HintServiceMeow.Core.Utilities
         /// </summary>
         public void ClearHint()
         {
-            InternalClearHint(Assembly.GetCallingAssembly().FullName);
+            InternalClearHint(GetCachedAssemblyName(Assembly.GetCallingAssembly()));
         }
 
         /// <summary>
@@ -477,10 +490,10 @@ namespace HintServiceMeow.Core.Utilities
             if (id is null)
                 throw new ArgumentNullException(nameof(id));
 
-            if (id == string.Empty)
+            if (id.Length == 0)
                 throw new ArgumentException("A empty string had been passed to GetHint");
 
-            return InternalGetHints(Assembly.GetCallingAssembly().FullName, x => x.Id == id).FirstOrDefault();
+            return hintCollection.FindFirstById(GetCachedAssemblyName(Assembly.GetCallingAssembly()), id);
         }
 
         /// <summary>
@@ -489,7 +502,7 @@ namespace HintServiceMeow.Core.Utilities
         /// <param name="guid">The unique identifier to search for.</param>
         /// <returns>The matching <see cref="AbstractHint"/>, or <see langword="null"/> if none is found.</returns>
         public AbstractHint? GetHint(Guid guid)
-            => InternalGetHints(Assembly.GetCallingAssembly().FullName, x => x.Guid == guid).FirstOrDefault();
+            => hintCollection.FindFirstByGuid(GetCachedAssemblyName(Assembly.GetCallingAssembly()), guid);
 
         /// <summary>
         /// Returns all hints registered by the calling assembly that match the specified identifier.
@@ -503,10 +516,10 @@ namespace HintServiceMeow.Core.Utilities
             if (id is null)
                 throw new ArgumentNullException(nameof(id));
 
-            if (id == string.Empty)
+            if (id.Length == 0)
                 throw new ArgumentException("A empty string had been passed to GetHints");
 
-            return InternalGetHints(Assembly.GetCallingAssembly().FullName, x => x.Id == id);
+            return hintCollection.GetHintsById(GetCachedAssemblyName(Assembly.GetCallingAssembly()), id);
         }
 
         /// <summary>
@@ -515,7 +528,7 @@ namespace HintServiceMeow.Core.Utilities
         /// <returns>An enumerable sequence of all hints belonging to the calling assembly.</returns>
         public IEnumerable<AbstractHint> GetHints()
         {
-            return InternalGetHints(Assembly.GetCallingAssembly().FullName);
+            return InternalGetHints(GetCachedAssemblyName(Assembly.GetCallingAssembly()));
         }
 
         /// <summary>
@@ -530,10 +543,10 @@ namespace HintServiceMeow.Core.Utilities
             if (id is null)
                 throw new ArgumentNullException(nameof(id));
 
-            if (id == string.Empty)
+            if (id.Length == 0)
                 throw new ArgumentException("A empty string had been passed to HasHint");
 
-            return InternalGetHints(Assembly.GetCallingAssembly().FullName, hint => hint.Id == id).Any();
+            return hintCollection.FindFirstById(GetCachedAssemblyName(Assembly.GetCallingAssembly()), id) is not null;
         }
 
         /// <summary>
@@ -543,7 +556,7 @@ namespace HintServiceMeow.Core.Utilities
         /// <returns><see langword="true"/> if a matching hint exists; otherwise <see langword="false"/>.</returns>
         public bool HasHint(Guid guid)
         {
-            return InternalGetHints(Assembly.GetCallingAssembly().FullName, hint => hint.Guid == guid).Any();
+            return hintCollection.FindFirstByGuid(GetCachedAssemblyName(Assembly.GetCallingAssembly()), guid) is not null;
         }
 
         /// <summary>
@@ -560,11 +573,10 @@ namespace HintServiceMeow.Core.Utilities
             if (id is null)
                 throw new ArgumentNullException(nameof(id));
 
-            if (id == string.Empty)
+            if (id.Length == 0)
                 throw new ArgumentException("A empty string had been passed to TryGetHint");
 
-            hint = InternalGetHints(Assembly.GetCallingAssembly().FullName, x => x.Id == id).FirstOrDefault();
-
+            hint = hintCollection.FindFirstById(GetCachedAssemblyName(Assembly.GetCallingAssembly()), id);
             return hint != null;
         }
 
@@ -576,7 +588,7 @@ namespace HintServiceMeow.Core.Utilities
         /// <returns><see langword="true"/> if a matching hint was found; otherwise <see langword="false"/>.</returns>
         public bool TryGetHint(Guid guid, out AbstractHint hint)
         {
-            hint = InternalGetHints(Assembly.GetCallingAssembly().FullName, x => x.Guid == guid).FirstOrDefault();
+            hint = hintCollection.FindFirstByGuid(GetCachedAssemblyName(Assembly.GetCallingAssembly()), guid);
             return hint != null;
         }
 #nullable restore
@@ -594,114 +606,174 @@ namespace HintServiceMeow.Core.Utilities
             if (id is null)
                 throw new ArgumentNullException(nameof(id));
 
-            if (id == string.Empty)
+            if (id.Length == 0)
                 throw new ArgumentException("A empty string had been passed to TryGetHints");
 
-            hints = InternalGetHints(Assembly.GetCallingAssembly().FullName, x => x.Id == id);
-            return hints.Any();
+            IReadOnlyList<AbstractHint> matched = hintCollection.GetHintsById(GetCachedAssemblyName(Assembly.GetCallingAssembly()), id);
+            hints = matched;
+            return matched.Count > 0;
         }
 
         void IDestructible.Destruct()
         {
             isDestructed = true; // Mark as destroyed to prevent further actions
 
-            coroutine.Kill(); // Stop coroutine
+            if (usesSharedTicker)
+                PlayerDisplayTickManager.Unregister(this);
+            else
+                coroutine?.Kill(); // Stop coroutine
 
             // Clear collection's reference to this pd
             hintCollection.CollectionChanged -= OnCollectionChanged;
 
-            // Clear hint's reference to this pd
-            foreach (AbstractHint hint in hintCollection.GetHints(null))
+            // Clear hint's reference to this pd and clear collection atomically
+            AbstractHint[] allRemoved = hintCollection.ClearHintsAndReturnRemoved(null);
+            for (int i = 0; i < allRemoved.Length; i++)
             {
-                hint.PropertyChanged -= OnHintUpdate;
-                UpdateAvailable -= hint.TryUpdateHint;
+                allRemoved[i].PropertyChanged -= OnHintUpdate;
             }
 
-            UpdateAvailable = null; // Clear event
+            lock (tickUpdateHintsLock)
+            {
+                tickUpdateHints.Clear();
+                tickUpdateHintsSnapshot = Array.Empty<AbstractHint>();
+            }
 
-            // Clear pd's reference to hints
-            hintCollection.ClearHints(null);
+            UpdateAvailable = null; // Clear external subscribers
 
-            ((IDestructible)updateScheduler).Destruct(); // Stop task scheduler's coroutine
-
-            ((IDestructible)adapter).Destruct(); // Stop compatibility adaptor's coroutine
+            ((IDestructible)updateScheduler).Destruct(); // Stop task scheduler
+            ((IDestructible)adapter).Destruct(); // Stop compatibility adaptor's coroutines
         }
 
-        /// <summary>
-        /// Not thread safe.
-        /// </summary>
-        /// <param name="referenceHub">The owner of the PlayerDisplay to destroy.</param>
         internal static void Destruct(ReferenceHub referenceHub)
         {
             if (referenceHub is null)
                 throw new ArgumentNullException(nameof(referenceHub));
 
-            ReferenceHubContext context = new(referenceHub);
-
-            lock (PlayerDisplayListLock)
+            if (ReferenceHubRegistry.Map.TryRemove(referenceHub, out PlayerDisplay? pd))
             {
-                PlayerDisplay? pd = PlayerDisplayList.FirstOrDefault(x => x.playerContext.Equals(context));
-
-                if (pd is null)
-                    return;
-
                 ((IDestructible)pd).Destruct();
-
-                PlayerDisplayList.Remove(pd); // Remove from the reference list
             }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static string GetCachedAssemblyName(Assembly assembly)
+        {
+            return AssemblyNameCache.GetOrAdd(assembly, static asm => asm.FullName);
         }
 
         internal void InternalAddHint(string name, AbstractHint hint)
         {
             hint.PropertyChanged += OnHintUpdate;
-            UpdateAvailable += hint.TryUpdateHint;
+
+            if (RequiresTickUpdate(hint))
+            {
+                RegisterTickUpdateHint(hint);
+            }
 
             hintCollection.AddHint(name, hint);
+        }
+
+        internal void InternalAddHints(string name, IEnumerable<AbstractHint> hints)
+        {
+            List<AbstractHint> batch = hints is ICollection<AbstractHint> col ? new List<AbstractHint>(col.Count) : new List<AbstractHint>(4);
+            foreach (AbstractHint hint in hints)
+            {
+                if (hint is null)
+                    continue;
+
+                hint.PropertyChanged += OnHintUpdate;
+                if (RequiresTickUpdate(hint))
+                    RegisterTickUpdateHint(hint);
+
+                batch.Add(hint);
+            }
+
+            if (batch.Count == 1)
+                hintCollection.AddHint(name, batch[0]);
+            else if (batch.Count > 1)
+                hintCollection.AddHints(name, batch);
         }
 
         internal void InternalRemoveHint(string? name, AbstractHint hint)
         {
             hint.PropertyChanged -= OnHintUpdate;
-            UpdateAvailable -= hint.TryUpdateHint;
+            UnregisterTickUpdateHint(hint);
 
             hintCollection.RemoveHint(name, hint);
         }
 
+        internal void InternalRemoveHints(string? name, IEnumerable<AbstractHint> hints)
+        {
+            List<AbstractHint> batch = hints is ICollection<AbstractHint> col ? new List<AbstractHint>(col.Count) : new List<AbstractHint>(4);
+            foreach (AbstractHint hint in hints)
+            {
+                if (hint is null)
+                    continue;
+
+                hint.PropertyChanged -= OnHintUpdate;
+                UnregisterTickUpdateHint(hint);
+                batch.Add(hint);
+            }
+
+            if (batch.Count == 1)
+                hintCollection.RemoveHint(name, batch[0]);
+            else if (batch.Count > 1)
+                hintCollection.RemoveHints(name, batch);
+        }
+
+        internal void InternalReplaceHints(string name, IReadOnlyList<AbstractHint> newHints)
+        {
+            for (int i = 0; i < newHints.Count; i++)
+            {
+                AbstractHint hint = newHints[i];
+                hint.PropertyChanged += OnHintUpdate;
+                if (RequiresTickUpdate(hint))
+                    RegisterTickUpdateHint(hint);
+            }
+
+            AbstractHint[] removed = hintCollection.ReplaceHints(name, newHints);
+            for (int i = 0; i < removed.Length; i++)
+            {
+                AbstractHint oldHint = removed[i];
+                oldHint.PropertyChanged -= OnHintUpdate;
+                UnregisterTickUpdateHint(oldHint);
+            }
+        }
+
         internal void InternalRemoveHint(string name, Guid guid)
         {
-            AbstractHint? hint = hintCollection.GetHints(name).FirstOrDefault(x => x.Guid.Equals(guid));
-
-            if (hint == null)
+            AbstractHint? removed = hintCollection.RemoveHintByGuid(name, guid);
+            if (removed is null)
                 return;
 
-            hint.PropertyChanged -= OnHintUpdate;
-            UpdateAvailable -= hint.TryUpdateHint;
-
-            hintCollection.RemoveHint(name, x => x.Guid.Equals(guid));
+            removed.PropertyChanged -= OnHintUpdate;
+            UnregisterTickUpdateHint(removed);
         }
 
         internal void InternalRemoveHint(string name, string id)
         {
-            IEnumerable<AbstractHint> removeList = hintCollection.GetHints(name).Where(predicate => predicate.Id == id);
+            List<AbstractHint>? removed = hintCollection.RemoveHintsById(name, id);
+            if (removed is null)
+                return;
 
-            foreach (AbstractHint hint in removeList)
+            for (int i = 0; i < removed.Count; i++)
             {
+                AbstractHint hint = removed[i];
                 hint.PropertyChanged -= OnHintUpdate;
-                UpdateAvailable -= hint.TryUpdateHint;
+                UnregisterTickUpdateHint(hint);
             }
-
-            hintCollection.RemoveHint(name, x => x.Id.Equals(id));
         }
 
         internal void InternalClearHint(string name)
         {
-            foreach (AbstractHint hint in hintCollection.GetHints(name).ToList())
+            AbstractHint[] removed = hintCollection.ClearHintsAndReturnRemoved(name);
+            for (int i = 0; i < removed.Length; i++)
             {
+                AbstractHint hint = removed[i];
                 hint.PropertyChanged -= OnHintUpdate;
-                UpdateAvailable -= hint.TryUpdateHint;
+                UnregisterTickUpdateHint(hint);
             }
-
-            hintCollection.ClearHints(name);
         }
 
         internal IReadOnlyList<AbstractHint> InternalGetHints(string name)
@@ -716,6 +788,114 @@ namespace HintServiceMeow.Core.Utilities
 
         internal void ShowCompatibilityHint(string assemblyName, string? content, float duration) => adapter.ShowHint(new CompatibilityAdaptorArg(assemblyName, content, duration));
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static bool RequiresTickUpdate(AbstractHint hint)
+        {
+            if (hint.NeedsContentTickUpdate())
+                return true;
+
+            Type type = hint.GetType();
+            if (type == typeof(Hint) || type == typeof(DynamicHint))
+                return false;
+
+            return HintTypeOverridesTryUpdateCache.GetOrAdd(type, static t =>
+            {
+                MethodInfo? method = t.GetMethod(nameof(AbstractHint.TryUpdateHint), BindingFlags.Public | BindingFlags.Instance);
+                return method is not null && method.DeclaringType != typeof(AbstractHint);
+            });
+        }
+
+        private void RegisterTickUpdateHint(AbstractHint hint)
+        {
+            lock (tickUpdateHintsLock)
+            {
+                if (!tickUpdateHints.Contains(hint))
+                {
+                    tickUpdateHints.Add(hint);
+                    tickUpdateHintsSnapshot = tickUpdateHints.ToArray();
+                }
+            }
+        }
+
+        private void UnregisterTickUpdateHint(AbstractHint hint)
+        {
+            if (tickUpdateHintsSnapshot.Length == 0)
+                return;
+
+            lock (tickUpdateHintsLock)
+            {
+                if (tickUpdateHints.Remove(hint))
+                {
+                    tickUpdateHintsSnapshot = tickUpdateHints.Count == 0 ? Array.Empty<AbstractHint>() : tickUpdateHints.ToArray();
+                }
+            }
+        }
+
+        private bool OnSchedulerTick()
+        {
+            if (isDestructed)
+                return true;
+
+            if (Interlocked.CompareExchange(ref isParsing, 1, 0) != 0)
+                return false; // If a parser task is already running, wait till next cycle to update
+
+            updateScheduler.Pause(); // Pause action until the parser task is finishing
+            ConcurrentTaskDispatcher.EnqueueGlobalAction(parseWorkAction);
+
+            return true;
+        }
+
+        private void ExecuteParseWork()
+        {
+            if (isDestructed)
+            {
+                Volatile.Write(ref isParsing, 0);
+                return;
+            }
+
+            try
+            {
+                string richText = Volatile.Read(ref hintParser).ParseToMessage(hintCollection);
+
+                if (isDestructed)
+                {
+                    Volatile.Write(ref isParsing, 0);
+                    return;
+                }
+
+                Volatile.Write(ref pendingRichText, richText);
+                mainThreadDispatcher.Dispatch(dispatchSendAction);
+            }
+            catch (Exception ex)
+            {
+                Logger.Instance.Error(ex);
+                Volatile.Write(ref isParsing, 0);
+                updateScheduler.Resume(); // Resume action if parser or main thread dispatcher failed
+            }
+        }
+
+        private void ExecuteMainThreadSend()
+        {
+            try
+            {
+                if (isDestructed)
+                    return;
+
+                string? richText = Interlocked.Exchange(ref pendingRichText, null);
+                if (richText is not null)
+                    SendHint(richText);
+            }
+            catch (Exception ex)
+            {
+                Logger.Instance.Error(ex);
+            }
+            finally
+            {
+                Volatile.Write(ref isParsing, 0);
+                updateScheduler.Resume(); // Resume action after the parser task is finishing
+            }
+        }
+
         private IEnumerator<float> CoroutineMethod()
         {
             while (true)
@@ -727,30 +907,78 @@ namespace HintServiceMeow.Core.Utilities
                     break;
 
                 // Reset the success flag
-                bool isSuccessful = true;
-
-                try
-                {
-                    // Periodic update
-                    if (updateScheduler.Elapsed > TimeSpan.FromSeconds(5))
-                        ScheduleUpdate();
-
-                    if (updateScheduler.IsReadyForNextAction)
-                    {
-                        UpdateAvailable?.Invoke(new UpdateAvailableEventArg(this));
-                    }
-                }
-                catch (Exception ex)
-                {
-                    Logger.Instance.Error(ex);
-                    isSuccessful = false; // If error occurred, set the success flag to false
-                }
+                bool isSuccessful = ExecuteTickCore(GlobalScheduleEngine.GetTimestamp());
 
                 // If the update is not successful, wait for a while before trying again so that it will not stuck the log.
                 if (!isSuccessful)
                 {
                     yield return 1f;
                 }
+            }
+        }
+
+        private bool TickFromSharedManager(long nowTimestamp)
+        {
+            if (nowTimestamp < errorBackoffUntilTimestamp)
+                return true;
+
+            if (!playerContext.IsValid())
+                return false;
+
+            if (!ExecuteTickCore(nowTimestamp))
+                errorBackoffUntilTimestamp = nowTimestamp + ErrorBackoffTicks;
+
+            return true;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private bool ExecuteTickCore(long nowTimestamp)
+        {
+            try
+            {
+                bool needsPeriodicRefresh;
+                bool isReady;
+
+                if (concreteUpdateScheduler is not null)
+                {
+                    // Lock-free single-timestamp check (zero TaskScheduler locks per frame)
+                    concreteUpdateScheduler.CheckTickState(nowTimestamp, PeriodicRefreshTicks, out needsPeriodicRefresh, out isReady);
+                }
+                else
+                {
+                    needsPeriodicRefresh = updateScheduler.Elapsed > PeriodicRefreshInterval;
+                    isReady = false;
+                }
+
+                // Periodic update
+                if (needsPeriodicRefresh)
+                    ScheduleUpdate();
+
+                UpdateAvailableEventHandler? externalHandler = UpdateAvailable;
+                AbstractHint[] autoHints = tickUpdateHintsSnapshot;
+
+                if (externalHandler is not null || autoHints.Length > 0)
+                {
+                    bool ready = concreteUpdateScheduler is not null ? isReady : updateScheduler.IsReadyForNextAction;
+                    if (ready)
+                    {
+                        cachedUpdateArg.PlayerDisplay = this;
+
+                        for (int i = 0; i < autoHints.Length; i++)
+                        {
+                            autoHints[i].TryUpdateHint(cachedUpdateArg);
+                        }
+
+                        externalHandler?.Invoke(cachedUpdateArg);
+                    }
+                }
+
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Logger.Instance.Error(ex);
+                return false;
             }
         }
 
@@ -764,21 +992,31 @@ namespace HintServiceMeow.Core.Utilities
             if (sender is not AbstractHint hint)
                 return;
 
-            // Skip if the hint's property changed when it is hided
-            if (ev.PropertyName != "Hide" && hint.Hide)
-                return;
-
-            if (hint.SyncSpeed == HintSyncSpeed.UnSync)
-                return;
-
-            float maxWaitingTime = hint.SyncSpeed switch
+            // Keep tick-update tracking synchronized when hint content changes between StringContent and AutoContent/custom
+            if (ev.PropertyName == nameof(AbstractHint.Content) || ev.PropertyName == nameof(AbstractHint.AutoText))
             {
-                HintSyncSpeed.Fastest => 0,
+                if (RequiresTickUpdate(hint))
+                    RegisterTickUpdateHint(hint);
+                else
+                    UnregisterTickUpdateHint(hint);
+            }
+
+            // Skip if the hint's property changed when it is hidden
+            if (ev.PropertyName != nameof(AbstractHint.Hide) && hint.Hide)
+                return;
+
+            HintSyncSpeed speed = hint.SyncSpeed;
+            if (speed == HintSyncSpeed.UnSync)
+                return;
+
+            float maxWaitingTime = speed switch
+            {
+                HintSyncSpeed.Fastest => 0f,
                 HintSyncSpeed.Fast => 0.1f,
                 HintSyncSpeed.Normal => 0.3f,
                 HintSyncSpeed.Slow => 1f,
                 HintSyncSpeed.Slowest => 3f,
-                _ => throw new ArgumentOutOfRangeException()
+                _ => throw new ArgumentOutOfRangeException(),
             };
 
             ScheduleUpdate(maxWaitingTime, hint);
@@ -786,51 +1024,62 @@ namespace HintServiceMeow.Core.Utilities
 
         private void ScheduleUpdate(float maxWaitingTime = float.MinValue, AbstractHint? updatingHint = null)
         {
-            if (maxWaitingTime <= 0)
+            if (maxWaitingTime <= 0f)
             {
                 updateScheduler.Invoke();
                 return;
             }
 
-            Logger.Instance.Debug($"Scheduling update with max waiting time: {maxWaitingTime}s");
-            IReadOnlyList<IReadOnlyList<AbstractHint>> allGroups = hintCollection.AllGroups;
-            List<AbstractHint> predictingHints = new List<AbstractHint>();
+            bool debug = Logger.IsDebugEnabled;
+            if (debug)
+                Logger.Instance.Debug($"Scheduling update with max waiting time: {maxWaitingTime}s");
 
-            for (int i = 0; i < allGroups.Count; i++)
-            {
-                for (int j = 0; j < allGroups[i].Count; j++)
-                {
-                    predictingHints.Add(allGroups[i][j]);
-                }
-            }
+            IReadOnlyList<AbstractHint> allHints = hintCollection.AllHints;
+            int hintCount = allHints.Count;
 
-            Logger.Instance.Debug($"Predicting hints count: {predictingHints.Count}");
+            if (debug)
+                Logger.Instance.Debug($"Predicting hints count: {hintCount}");
+
             DateTime now = DateTime.Now;
             DateTime maxTime = now.AddSeconds(maxWaitingTime);
             DateTime delayedUpdateTime = now;
 
-            Logger.Instance.Debug($"delayed update: {delayedUpdateTime}");
-            foreach (var h in predictingHints)
+            if (debug)
+                Logger.Instance.Debug($"delayed update: {delayedUpdateTime}");
+
+            HintSyncSpeed? updatingSpeed = updatingHint?.SyncSpeed;
+
+            for (int i = 0; i < hintCount; i++)
             {
-                if (h.SyncSpeed < updatingHint?.SyncSpeed || h == updatingHint)
+                AbstractHint h = allHints[i];
+                if (ReferenceEquals(h, updatingHint))
                     continue;
 
-                Logger.Instance.Debug($"Predicting hint: {h.Id} ({h.Guid})");
-                DateTime estNextUpdate = h.UpdateAnalyser.EstimateNextUpdate();
+                if (updatingSpeed.HasValue && h.SyncSpeed < updatingSpeed.Value)
+                    continue;
+
+                if (debug)
+                    Logger.Instance.Debug($"Predicting hint: {h.Id} ({h.Guid})");
+
+                DateTime estNextUpdate = h.TryEstimateNextUpdate();
 
                 if (estNextUpdate == DateTime.MaxValue)
                     continue;
 
-                TimeSpan delta = estNextUpdate - now;
-
-                Logger.Instance.Debug($"Estimated next update time: {estNextUpdate} (in {delta.TotalSeconds}s)");
+                if (debug)
+                {
+                    TimeSpan delta = estNextUpdate - now;
+                    Logger.Instance.Debug($"Estimated next update time: {estNextUpdate} (in {delta.TotalSeconds}s)");
+                }
 
                 // Only consider the updates that will happen within the max waiting time
                 if (estNextUpdate > delayedUpdateTime && estNextUpdate < maxTime)
                     delayedUpdateTime = estNextUpdate;
             }
 
-            Logger.Instance.Debug($"Final delayed update: {delayedUpdateTime}");
+            if (debug)
+                Logger.Instance.Debug($"Final delayed update: {delayedUpdateTime}");
+
             float delay = (float)(delayedUpdateTime - now).TotalSeconds;
 
             // Clamp delay to maxWaitingTime
@@ -840,85 +1089,116 @@ namespace HintServiceMeow.Core.Utilities
             updateScheduler.Invoke(delay, DelayType.KeepFastest);
         }
 
-        private void StartParserTask()
-        {
-            lock (currentParserTaskLock)
-            {
-                if (currentParserTask is not null)
-                    return;
-
-                currentParserTask =
-                    ConcurrentTaskDispatcher.Instance.Enqueue(async () =>
-                    {
-                        string richText;
-
-                        try
-                        {
-                            richText = hintParser.ParseToMessage(hintCollection);
-
-                            mainThreadDispatcher.Dispatch(() =>
-                            {
-                                try
-                                {
-                                    // If destroyed while waiting for main thread, skip the update
-                                    if (this.isDestructed)
-                                        return;
-
-                                    SendHint(richText);
-                                }
-                                catch (Exception ex)
-                                {
-                                    Logger.Instance.Error(ex);
-                                }
-                                finally
-                                {
-                                    lock (currentParserTaskLock)
-                                    {
-                                        currentParserTask = null; // Does this in main thread
-                                    }
-
-                                    updateScheduler.Resume(); // Resume action after the parser task is finishing
-                                }
-                            });
-                        }
-                        catch (Exception ex)
-                        {
-                            Logger.Instance.Error(ex);
-
-                            lock (currentParserTaskLock)
-                            {
-                                currentParserTask = null;
-                            }
-
-                            updateScheduler.Resume(); // Resume action if parser or main thread dispatcher failed
-
-                            return Task.CompletedTask;
-                        }
-
-                        return Task.CompletedTask;
-                    });
-            }
-        }
-
         private void SendHint(string text)
         {
-            IDisplayOutput[] outputsSnapshot;
+            IDisplayOutput[] outputsSnapshot = displayOutputsSnapshot;
+            if (outputsSnapshot.Length == 0)
+                return;
 
-            lock (displayOutputsLock)
-            {
-                outputsSnapshot = displayOutputs.ToArray();
-            }
-
-            var arg = new DisplayOutputArg(this, text);
-            foreach (IDisplayOutput output in outputsSnapshot)
+            DisplayOutputArg arg = new(this, text);
+            for (int i = 0; i < outputsSnapshot.Length; i++)
             {
                 try
                 {
-                    output.ShowHint(arg);
+                    outputsSnapshot[i].ShowHint(arg);
                 }
                 catch (Exception ex)
                 {
                     Logger.Instance.Error(ex);
+                }
+            }
+        }
+
+        private static class ReferenceHubRegistry
+        {
+            public static readonly ConcurrentDictionary<ReferenceHub, PlayerDisplay> Map = new();
+        }
+
+        /// <summary>
+        /// Consolidates all production PlayerDisplay per-frame checks into a single shared MEC coroutine,
+        /// reducing 200+ Unity/MEC coroutine state machines down to 1 coroutine and 1 timestamp read per frame.
+        /// </summary>
+        private static class PlayerDisplayTickManager
+        {
+            private static readonly object SyncLock = new();
+            private static readonly List<PlayerDisplay> ActiveDisplays = new(64);
+
+            private static volatile PlayerDisplay[] snapshot = Array.Empty<PlayerDisplay>();
+            private static ICoroutineRunner? sharedRunner;
+            private static ICoroutine? sharedCoroutine;
+
+            public static void Register(PlayerDisplay display)
+            {
+                lock (SyncLock)
+                {
+                    if (!ActiveDisplays.Contains(display))
+                    {
+                        ActiveDisplays.Add(display);
+                        snapshot = ActiveDisplays.ToArray();
+                    }
+
+                    if (sharedCoroutine is null)
+                    {
+                        sharedRunner ??= new UnityCoroutineRunner();
+                        sharedCoroutine = sharedRunner.StartCoroutine(SharedTickLoop());
+                    }
+                }
+            }
+
+            public static void Unregister(PlayerDisplay display)
+            {
+                ICoroutine? coroutineToKill = null;
+
+                lock (SyncLock)
+                {
+                    if (ActiveDisplays.Remove(display))
+                    {
+                        snapshot = ActiveDisplays.Count == 0 ? Array.Empty<PlayerDisplay>() : ActiveDisplays.ToArray();
+                    }
+
+                    if (ActiveDisplays.Count == 0 && sharedCoroutine is not null)
+                    {
+                        coroutineToKill = sharedCoroutine;
+                        sharedCoroutine = null;
+                    }
+                }
+
+                coroutineToKill?.Kill();
+            }
+
+            private static IEnumerator<float> SharedTickLoop()
+            {
+                while (true)
+                {
+                    yield return -1f;
+
+                    PlayerDisplay[] current = snapshot;
+                    if (current.Length == 0)
+                    {
+                        lock (SyncLock)
+                        {
+                            if (ActiveDisplays.Count == 0)
+                            {
+                                sharedCoroutine = null;
+                                yield break;
+                            }
+                        }
+
+                        continue;
+                    }
+
+                    long now = GlobalScheduleEngine.GetTimestamp();
+                    for (int i = 0; i < current.Length; i++)
+                    {
+                        PlayerDisplay pd = current[i];
+                        if (pd.isDestructed)
+                            continue;
+
+                        if (!pd.TickFromSharedManager(now))
+                        {
+                            Unregister(pd);
+                        }
+                    }
                 }
             }
         }

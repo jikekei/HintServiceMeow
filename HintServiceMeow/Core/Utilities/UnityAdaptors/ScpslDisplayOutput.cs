@@ -8,6 +8,9 @@
 
     internal class ScpslDisplayOutput(NetworkConnection connectionToPlayer) : IDisplayOutput
     {
+        private static readonly Hints.HintParameter[] DefaultParameters = [new Hints.StringHintParameter(string.Empty)];
+        private static readonly Hints.HintEffect[] DefaultEffects = [new Hints.AlphaEffect(1)];
+
         private readonly NetworkConnection? connectionToPlayer = connectionToPlayer;
 
         public void ShowHint(DisplayOutputArg ev)
@@ -17,7 +20,7 @@
                 if (connectionToPlayer is not { isReady: true })
                     return;
 
-                Hints.HintMessage hintMessageTemplate = new(new Hints.TextHint(ev.Content, [new Hints.StringHintParameter(string.Empty)], [new Hints.AlphaEffect(1)], 99999f));
+                Hints.HintMessage hintMessageTemplate = new(new Hints.TextHint(ev.Content, DefaultParameters, DefaultEffects, 99999f));
                 connectionToPlayer.Send(hintMessageTemplate);
             }
             catch (Exception ex)

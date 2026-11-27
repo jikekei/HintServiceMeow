@@ -2,6 +2,7 @@ namespace HintServiceMeow.Core.Models.Hints
 {
     using System;
     using System.ComponentModel;
+    using System.Runtime.CompilerServices;
     using System.Threading;
     using HintServiceMeow.Core.Enum;
     using HintServiceMeow.Core.Interface;
@@ -16,13 +17,39 @@ namespace HintServiceMeow.Core.Models.Hints
     /// </summary>
     public abstract class AbstractHint : INotifyPropertyChanged
     {
-        private readonly Guid guid = Guid.NewGuid();
+        private static readonly PropertyChangedEventArgs SyncSpeedChangedArgs = new(nameof(SyncSpeed));
+        private static readonly PropertyChangedEventArgs FontSizeChangedArgs = new(nameof(FontSize));
+        private static readonly PropertyChangedEventArgs LineHeightChangedArgs = new(nameof(LineHeight));
+        private static readonly PropertyChangedEventArgs ContentChangedArgs = new(nameof(Content));
+        private static readonly PropertyChangedEventArgs TextChangedArgs = new(nameof(Text));
+        private static readonly PropertyChangedEventArgs AutoTextChangedArgs = new(nameof(AutoText));
+        private static readonly PropertyChangedEventArgs HideChangedArgs = new(nameof(Hide));
+        private static readonly PropertyChangedEventArgs YCoordinateChangedArgs = new(nameof(Hint.YCoordinate));
+        private static readonly PropertyChangedEventArgs XCoordinateChangedArgs = new(nameof(Hint.XCoordinate));
+        private static readonly PropertyChangedEventArgs AlignmentChangedArgs = new(nameof(Hint.Alignment));
+        private static readonly PropertyChangedEventArgs YCoordinateAlignChangedArgs = new(nameof(Hint.YCoordinateAlign));
+        private static readonly PropertyChangedEventArgs TopBoundaryChangedArgs = new(nameof(DynamicHint.TopBoundary));
+        private static readonly PropertyChangedEventArgs BottomBoundaryChangedArgs = new(nameof(DynamicHint.BottomBoundary));
+        private static readonly PropertyChangedEventArgs LeftBoundaryChangedArgs = new(nameof(DynamicHint.LeftBoundary));
+        private static readonly PropertyChangedEventArgs RightBoundaryChangedArgs = new(nameof(DynamicHint.RightBoundary));
+        private static readonly PropertyChangedEventArgs TargetYChangedArgs = new(nameof(DynamicHint.TargetY));
+        private static readonly PropertyChangedEventArgs TargetXChangedArgs = new(nameof(DynamicHint.TargetX));
+        private static readonly PropertyChangedEventArgs TopMarginChangedArgs = new(nameof(DynamicHint.TopMargin));
+        private static readonly PropertyChangedEventArgs BottomMarginChangedArgs = new(nameof(DynamicHint.BottomMargin));
+        private static readonly PropertyChangedEventArgs LeftMarginChangedArgs = new(nameof(DynamicHint.LeftMargin));
+        private static readonly PropertyChangedEventArgs RightMarginChangedArgs = new(nameof(DynamicHint.RightMargin));
+        private static readonly PropertyChangedEventArgs PriorityChangedArgs = new(nameof(DynamicHint.Priority));
+        private static readonly PropertyChangedEventArgs StrategyChangedArgs = new(nameof(DynamicHint.Strategy));
 
-        private IUpdateAnalyser analyser = new UpdateAnalyzer();
+        private readonly Guid guid = Guid.NewGuid();
+        private readonly object contentLock = new();
+
+        private ReaderWriterLockSlim? lockObj;
+        private IUpdateAnalyser? analyser;
 
         private string id = string.Empty;
 
-        private HintSyncSpeed syncSpeed = HintSyncSpeed.Normal;
+        private int syncSpeed = (int)HintSyncSpeed.Normal;
 
         private int fontSize = 20;
 
@@ -30,7 +57,8 @@ namespace HintServiceMeow.Core.Models.Hints
 
         private AbstractHintContent content = new StringContent(string.Empty);
 
-        private bool hide;
+        private int hide;
+        private long stateVersion;
 
         #region Constructors
 
@@ -47,20 +75,12 @@ namespace HintServiceMeow.Core.Models.Hints
         /// <param name="hint">The hint whose properties are copied into this instance.</param>
         protected AbstractHint(AbstractHint hint)
         {
-            Lock.EnterWriteLock();
-            try
-            {
-                id = hint.id;
-                syncSpeed = hint.syncSpeed;
-                fontSize = hint.fontSize;
-                lineHeight = hint.lineHeight;
-                content = hint.content;
-                hide = hint.hide;
-            }
-            finally
-            {
-                Lock.ExitWriteLock();
-            }
+            id = Volatile.Read(ref hint.id);
+            syncSpeed = Volatile.Read(ref hint.syncSpeed);
+            fontSize = Volatile.Read(ref hint.fontSize);
+            lineHeight = Volatile.Read(ref hint.lineHeight);
+            content = Volatile.Read(ref hint.content);
+            hide = Volatile.Read(ref hint.hide);
         }
         #endregion
 
@@ -80,82 +100,24 @@ namespace HintServiceMeow.Core.Models.Hints
         /// </summary>
         public IUpdateAnalyser UpdateAnalyser
         {
-            get
-            {
-                Lock.EnterReadLock();
-                try
-                {
-                    return analyser;
-                }
-                finally
-                {
-                    Lock.ExitReadLock();
-                }
-            }
+            get => Volatile.Read(ref analyser) ?? LazyInitializer.EnsureInitialized(ref analyser, static () => new UpdateAnalyzer())!;
 
-            set
-            {
-                Lock.EnterWriteLock();
-                try
-                {
-                    analyser = value;
-                }
-                finally
-                {
-                    Lock.ExitWriteLock();
-                }
-            }
+            set => Volatile.Write(ref analyser, value);
         }
 
         /// <summary>
         /// Gets the unique identifier for this hint instance.
         /// </summary>
-        public Guid Guid
-        {
-            get
-            {
-                Lock.EnterReadLock();
-                try
-                {
-                    return guid;
-                }
-                finally
-                {
-                    Lock.ExitReadLock();
-                }
-            }
-        }
+        public Guid Guid => guid;
 
         /// <summary>
         /// Gets or sets the logical identifier used to group or retrieve this hint.
         /// </summary>
         public string Id
         {
-            get
-            {
-                Lock.EnterReadLock();
-                try
-                {
-                    return id;
-                }
-                finally
-                {
-                    Lock.ExitReadLock();
-                }
-            }
+            get => Volatile.Read(ref id);
 
-            set
-            {
-                Lock.EnterWriteLock();
-                try
-                {
-                    id = value;
-                }
-                finally
-                {
-                    Lock.ExitWriteLock();
-                }
-            }
+            set => Volatile.Write(ref id, value);
         }
 
         /// <summary>
@@ -163,33 +125,13 @@ namespace HintServiceMeow.Core.Models.Hints
         /// </summary>
         public HintSyncSpeed SyncSpeed
         {
-            get
-            {
-                Lock.EnterReadLock();
-                try
-                {
-                    return syncSpeed;
-                }
-                finally
-                {
-                    Lock.ExitReadLock();
-                }
-            }
+            get => (HintSyncSpeed)Volatile.Read(ref syncSpeed);
 
             set
             {
-                Lock.EnterWriteLock();
-                try
-                {
-                    if (syncSpeed == value)
-                        return;
-
-                    syncSpeed = value;
-                }
-                finally
-                {
-                    Lock.ExitWriteLock();
-                }
+                int newVal = (int)value;
+                if (Interlocked.Exchange(ref syncSpeed, newVal) == newVal)
+                    return;
 
                 OnHintUpdated(nameof(SyncSpeed));
             }
@@ -200,33 +142,12 @@ namespace HintServiceMeow.Core.Models.Hints
         /// </summary>
         public int FontSize
         {
-            get
-            {
-                Lock.EnterReadLock();
-                try
-                {
-                    return fontSize;
-                }
-                finally
-                {
-                    Lock.ExitReadLock();
-                }
-            }
+            get => Volatile.Read(ref fontSize);
 
             set
             {
-                Lock.EnterWriteLock();
-                try
-                {
-                    if (fontSize == value)
-                        return;
-
-                    fontSize = value;
-                }
-                finally
-                {
-                    Lock.ExitWriteLock();
-                }
+                if (Interlocked.Exchange(ref fontSize, value) == value)
+                    return;
 
                 OnHintUpdated(nameof(FontSize));
             }
@@ -237,33 +158,13 @@ namespace HintServiceMeow.Core.Models.Hints
         /// </summary>
         public float LineHeight
         {
-            get
-            {
-                Lock.EnterReadLock();
-                try
-                {
-                    return lineHeight;
-                }
-                finally
-                {
-                    Lock.ExitReadLock();
-                }
-            }
+            get => Volatile.Read(ref lineHeight);
 
             set
             {
-                Lock.EnterWriteLock();
-                try
-                {
-                    if (lineHeight.Equals(value))
-                        return;
-
-                    lineHeight = value;
-                }
-                finally
-                {
-                    Lock.ExitWriteLock();
-                }
+                float prev = Interlocked.Exchange(ref lineHeight, value);
+                if (prev.Equals(value))
+                    return;
 
                 OnHintUpdated(nameof(LineHeight));
             }
@@ -274,35 +175,19 @@ namespace HintServiceMeow.Core.Models.Hints
         /// </summary>
         public AbstractHintContent Content
         {
-            get
-            {
-                Lock.EnterReadLock();
-                try
-                {
-                    return content;
-                }
-                finally
-                {
-                    Lock.ExitReadLock();
-                }
-            }
+            get => Volatile.Read(ref content);
 
             set
             {
-                Lock.EnterWriteLock();
-                try
+                lock (contentLock)
                 {
-                    if (content == value)
+                    if (ReferenceEquals(content, value))
                         return;
 
-                    Content.ContentUpdated -= OnContentUpdate;
+                    content.ContentUpdated -= OnContentUpdate;
 
                     content = value;
                     content.ContentUpdated += OnContentUpdate;
-                }
-                finally
-                {
-                    Lock.ExitWriteLock();
                 }
 
                 OnHintUpdated(nameof(Content));
@@ -317,48 +202,52 @@ namespace HintServiceMeow.Core.Models.Hints
         {
             get
             {
-                Lock.EnterReadLock();
-                try
-                {
-                    if (Content is StringContent)
-                    {
-                        return Content.GetText();
-                    }
+                AbstractHintContent current = Volatile.Read(ref content);
+                if (current is StringContent)
+                    return current.GetText();
 
-                    return null;
-                }
-                finally
-                {
-                    Lock.ExitReadLock();
-                }
+                return null;
             }
 
             set
             {
-                Lock.EnterWriteLock();
+                StringContent? existingStringContent = null;
+                bool replaced = false;
+
                 try
                 {
-                    if (Content is StringContent textContent)
+                    lock (contentLock)
                     {
-                        textContent.Text = value;
+                        if (content is StringContent textContent)
+                        {
+                            existingStringContent = textContent;
+                        }
+                        else
+                        {
+                            content.ContentUpdated -= OnContentUpdate;
+                            content = new StringContent(value);
+                            content.ContentUpdated += OnContentUpdate;
+                            replaced = true;
+                        }
                     }
-                    else
+
+                    if (existingStringContent is not null)
                     {
-                        content.ContentUpdated -= OnContentUpdate;
-                        content = new StringContent(value);
-                        content.ContentUpdated += OnContentUpdate;
+                        if (string.Equals(existingStringContent.Text, value, StringComparison.Ordinal))
+                            return;
+
+                        existingStringContent.Text = value;
                     }
                 }
                 catch (Exception ex)
                 {
                     Logger.Instance.Error(ex);
                 }
-                finally
-                {
-                    Lock.ExitWriteLock();
-                }
 
-                OnHintUpdated(nameof(Text));
+                if (replaced || existingStringContent is not null)
+                {
+                    OnHintUpdated(nameof(Text));
+                }
             }
         }
 
@@ -371,34 +260,19 @@ namespace HintServiceMeow.Core.Models.Hints
         {
             get
             {
-                Lock.EnterReadLock();
-                try
-                {
-                    if (Content is AutoContent autoContent)
-                    {
-                        return autoContent.AutoText;
-                    }
+                if (Volatile.Read(ref content) is AutoContent autoContent)
+                    return autoContent.AutoText;
 
-                    return null;
-                }
-                finally
-                {
-                    Lock.ExitReadLock();
-                }
+                return null;
             }
 
             set
             {
-                Lock.EnterWriteLock();
-                try
+                lock (contentLock)
                 {
                     content.ContentUpdated -= OnContentUpdate;
                     content = new AutoContent(value);
                     content.ContentUpdated += OnContentUpdate;
-                }
-                finally
-                {
-                    Lock.ExitWriteLock();
                 }
 
                 OnHintUpdated(nameof(AutoText));
@@ -410,42 +284,29 @@ namespace HintServiceMeow.Core.Models.Hints
         /// </summary>
         public bool Hide
         {
-            get
-            {
-                Lock.EnterReadLock();
-                try
-                {
-                    return hide;
-                }
-                finally
-                {
-                    Lock.ExitReadLock();
-                }
-            }
+            get => Volatile.Read(ref hide) != 0;
 
             set
             {
-                Lock.EnterWriteLock();
-                try
-                {
-                    if (hide == value)
-                        return;
-
-                    hide = value;
-                }
-                finally
-                {
-                    Lock.ExitWriteLock();
-                }
+                int newVal = value ? 1 : 0;
+                if (Interlocked.Exchange(ref hide, newVal) == newVal)
+                    return;
 
                 OnHintUpdated(nameof(Hide));
             }
         }
 
         /// <summary>
+        /// Gets the monotonically increasing state version incremented on every property or content mutation.
+        /// </summary>
+        internal long StateVersion => Volatile.Read(ref stateVersion);
+
+        /// <summary>
         /// Gets the reader/writer lock used to synchronize access to this hint's fields.
         /// </summary>
-        protected ReaderWriterLockSlim Lock { get; } = new(LockRecursionPolicy.SupportsRecursion);
+        protected ReaderWriterLockSlim Lock =>
+            Volatile.Read(ref lockObj)
+            ?? LazyInitializer.EnsureInitialized(ref lockObj, static () => new ReaderWriterLockSlim(LockRecursionPolicy.SupportsRecursion))!;
         #endregion
 
         #region Methods
@@ -456,7 +317,39 @@ namespace HintServiceMeow.Core.Models.Hints
         /// <param name="ev">The event arguments containing the player display context.</param>
         public virtual void TryUpdateHint(UpdateAvailableEventArg ev)
         {
-            Content.TryUpdate(new ContentUpdateArg(this, ev.PlayerDisplay));
+            AbstractHintContent current = Volatile.Read(ref content);
+
+            // Fast path: static StringContent has a no-op TryUpdate; skip ContentUpdateArg allocation
+            if (current.GetType() == typeof(StringContent))
+                return;
+
+            // Fast path: skip ContentUpdateArg allocation when AutoContent is not yet due
+            if (current is AutoContent autoContent && !autoContent.IsDueNow())
+                return;
+
+            current.TryUpdate(new ContentUpdateArg(this, ev.PlayerDisplay));
+        }
+
+        /// <summary>
+        /// Estimates next update without eagerly allocating an UpdateAnalyzer for static hints that never changed.
+        /// </summary>
+        /// <returns>Estimated next update time, or <see cref="DateTime.MaxValue"/> if unavailable.</returns>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal DateTime TryEstimateNextUpdate()
+        {
+            IUpdateAnalyser? currentAnalyser = Volatile.Read(ref analyser);
+            return currentAnalyser is null ? DateTime.MaxValue : currentAnalyser.EstimateNextUpdate();
+        }
+
+        /// <summary>
+        /// Returns whether this hint currently has a content type requiring per-tick update polling.
+        /// </summary>
+        /// <returns><see langword="true"/> if content is not plain <see cref="StringContent"/>.</returns>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal bool NeedsContentTickUpdate()
+        {
+            AbstractHintContent? current = Volatile.Read(ref content);
+            return current is not null && current.GetType() != typeof(StringContent);
         }
 
         /// <summary>
@@ -465,21 +358,23 @@ namespace HintServiceMeow.Core.Models.Hints
         /// <param name="copyFrom">Copy parameter from.</param>
         internal void CopyFieldsFrom(AbstractHint copyFrom)
         {
-            this.id = copyFrom.id;
-            this.syncSpeed = copyFrom.syncSpeed;
-            this.fontSize = copyFrom.fontSize;
-            this.lineHeight = copyFrom.lineHeight;
-            this.content = copyFrom.content;
-            this.hide = copyFrom.hide;
+            this.id = Volatile.Read(ref copyFrom.id);
+            this.syncSpeed = Volatile.Read(ref copyFrom.syncSpeed);
+            this.fontSize = Volatile.Read(ref copyFrom.fontSize);
+            this.lineHeight = Volatile.Read(ref copyFrom.lineHeight);
+            this.content = Volatile.Read(ref copyFrom.content);
+            this.hide = Volatile.Read(ref copyFrom.hide);
+            Interlocked.Increment(ref stateVersion);
         }
 
         /// <summary>
         /// Not thread friendly, should only be used in pool.
         /// </summary>
-        internal void ResetFields()
+        internal virtual void ResetFields()
         {
             this.id = string.Empty;
             this.content = null!;
+            Interlocked.Increment(ref stateVersion);
         }
 
         /// <summary>
@@ -488,9 +383,53 @@ namespace HintServiceMeow.Core.Models.Hints
         /// <param name="argumentName">The name of the property that changed.</param>
         protected virtual void OnHintUpdated(string argumentName)
         {
-            analyser.OnUpdate();
+            Interlocked.Increment(ref stateVersion);
 
-            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(argumentName));
+            PropertyChangedEventHandler? handler = PropertyChanged;
+            IUpdateAnalyser? currentAnalyser = Volatile.Read(ref analyser);
+
+            if (currentAnalyser is not null)
+            {
+                currentAnalyser.OnUpdate();
+            }
+            else if (handler is not null)
+            {
+                // Lazily initialize analyser only when hint is actively attached/observed
+                UpdateAnalyser.OnUpdate();
+            }
+
+            handler?.Invoke(this, GetCachedPropertyChangedArgs(argumentName));
+        }
+
+        private static PropertyChangedEventArgs GetCachedPropertyChangedArgs(string propertyName)
+        {
+            return propertyName switch
+            {
+                nameof(Text) => TextChangedArgs,
+                nameof(Content) => ContentChangedArgs,
+                nameof(Hide) => HideChangedArgs,
+                nameof(FontSize) => FontSizeChangedArgs,
+                nameof(LineHeight) => LineHeightChangedArgs,
+                nameof(SyncSpeed) => SyncSpeedChangedArgs,
+                nameof(AutoText) => AutoTextChangedArgs,
+                nameof(Hint.YCoordinate) => YCoordinateChangedArgs,
+                nameof(Hint.XCoordinate) => XCoordinateChangedArgs,
+                nameof(Hint.Alignment) => AlignmentChangedArgs,
+                nameof(Hint.YCoordinateAlign) => YCoordinateAlignChangedArgs,
+                nameof(DynamicHint.TopBoundary) => TopBoundaryChangedArgs,
+                nameof(DynamicHint.BottomBoundary) => BottomBoundaryChangedArgs,
+                nameof(DynamicHint.LeftBoundary) => LeftBoundaryChangedArgs,
+                nameof(DynamicHint.RightBoundary) => RightBoundaryChangedArgs,
+                nameof(DynamicHint.TargetY) => TargetYChangedArgs,
+                nameof(DynamicHint.TargetX) => TargetXChangedArgs,
+                nameof(DynamicHint.TopMargin) => TopMarginChangedArgs,
+                nameof(DynamicHint.BottomMargin) => BottomMarginChangedArgs,
+                nameof(DynamicHint.LeftMargin) => LeftMarginChangedArgs,
+                nameof(DynamicHint.RightMargin) => RightMarginChangedArgs,
+                nameof(DynamicHint.Priority) => PriorityChangedArgs,
+                nameof(DynamicHint.Strategy) => StrategyChangedArgs,
+                _ => new PropertyChangedEventArgs(propertyName),
+            };
         }
 
         private void OnContentUpdate()

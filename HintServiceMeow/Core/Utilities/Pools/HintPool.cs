@@ -2,12 +2,16 @@
 {
     using System;
     using System.Collections.Concurrent;
+    using System.Threading;
     using HintServiceMeow.Core.Interface;
     using HintServiceMeow.Core.Models.Hints;
 
     internal class HintPool : IPool<Hint>
     {
+        private const int MaxPoolSize = 512;
+
         private readonly ConcurrentBag<Hint> pool = new();
+        private int approximateCount;
 
         public static HintPool Instance { get; } = new();
 
@@ -18,7 +22,10 @@
         public Hint Rent()
         {
             if (pool.TryTake(out Hint hint))
+            {
+                Interlocked.Decrement(ref approximateCount);
                 return hint;
+            }
 
             return new Hint();
         }
@@ -30,7 +37,14 @@
 
             item.ResetFields();
 
-            pool.Add(item);
+            if (Interlocked.Increment(ref approximateCount) <= MaxPoolSize)
+            {
+                pool.Add(item);
+            }
+            else
+            {
+                Interlocked.Decrement(ref approximateCount);
+            }
         }
     }
 }

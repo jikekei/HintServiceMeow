@@ -1,6 +1,7 @@
 ﻿namespace HintServiceMeow.Core.Utilities
 {
     using System;
+    using System.Diagnostics;
     using System.Threading;
     using System.Threading.Tasks;
     using HintServiceMeow.Core.Utilities.Tools;
@@ -9,11 +10,12 @@
     {
         private readonly CancellationTokenSource cts = new();
         private readonly TimeSpan interval;
+        private readonly long intervalStopwatchTicks;
         private readonly Func<Task> actionAsync;
         private readonly Task loopTask;
-        private readonly object pauseLock = new();
 
-        private bool paused;
+        private volatile bool paused;
+        private int disposed;
 
         /// <summary>
         /// Initializes a new instance of the <see cref="PeriodicRunner"/> class.
@@ -26,6 +28,7 @@
         {
             this.actionAsync = actionAsync ?? throw new ArgumentNullException(nameof(actionAsync));
             this.interval = interval >= TimeSpan.Zero ? interval : throw new ArgumentOutOfRangeException(nameof(interval));
+            this.intervalStopwatchTicks = GlobalScheduleEngine.TimeSpanToStopwatchTicks(this.interval);
             loopTask = RunLoopAsync(runImmediately, cts.Token);
         }
 
@@ -40,26 +43,26 @@
             bool runImmediately = false)
             => new(actionAsync, interval, runImmediately);
 
-        public void Pause()
-        {
-            lock (pauseLock)
-            {
-                paused = true;
-            }
-        }
+        public void Pause() => paused = true;
 
-        public void Resume()
-        {
-            lock (pauseLock)
-            {
-                paused = false;
-            }
-        }
+        public void Resume() => paused = false;
 
         public void Dispose()
         {
-            cts.Cancel();
-            cts.Dispose();
+            if (Interlocked.Exchange(ref disposed, 1) != 0)
+                return;
+
+            try
+            {
+                cts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+            finally
+            {
+                cts.Dispose();
+            }
         }
 
         private async Task RunLoopAsync(bool runImmediately, CancellationToken token)
@@ -69,35 +72,34 @@
                 if (runImmediately)
                     await InvokeActionSafeAsync(token).ConfigureAwait(false);
 
-                DateTime nextDue = DateTime.UtcNow + interval;
+                long nextDue = Stopwatch.GetTimestamp() + intervalStopwatchTicks;
 
                 while (!token.IsCancellationRequested)
                 {
-                    TimeSpan delay = nextDue - DateTime.UtcNow;
-                    if (delay > TimeSpan.Zero)
-                        await Task.Delay(delay, token).ConfigureAwait(false);
+                    long remainingTicks = nextDue - Stopwatch.GetTimestamp();
+                    if (remainingTicks > 0)
+                    {
+                        TimeSpan delay = GlobalScheduleEngine.StopwatchTicksToTimeSpan(remainingTicks);
+                        if (delay > TimeSpan.Zero)
+                            await Task.Delay(delay, token).ConfigureAwait(false);
+                    }
 
-                    if (!IsPaused())
+                    if (!paused)
                     {
                         await InvokeActionSafeAsync(token).ConfigureAwait(false);
-                        nextDue = DateTime.UtcNow + interval;
+                        nextDue = Stopwatch.GetTimestamp() + intervalStopwatchTicks;
                     }
                     else
                     {
-                        // Paused
                         await Task.Delay(interval, token).ConfigureAwait(false);
+                        nextDue = Stopwatch.GetTimestamp();
                     }
                 }
             }
-            catch (TaskCanceledException)
+            catch (OperationCanceledException)
             {
-            } // Action cancelled
-        }
-
-        private bool IsPaused()
-        {
-            lock (pauseLock)
-                return paused;
+                // Action cancelled
+            }
         }
 
         private async Task InvokeActionSafeAsync(CancellationToken token)

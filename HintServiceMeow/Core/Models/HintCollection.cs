@@ -3,7 +3,7 @@ namespace HintServiceMeow.Core.Models
     using System;
     using System.Collections.Generic;
     using System.Collections.Specialized;
-    using System.Linq;
+    using System.Threading;
     using HintServiceMeow.Core.Models.Hints;
 
     /// <summary>
@@ -17,6 +17,7 @@ namespace HintServiceMeow.Core.Models
 
         private IReadOnlyList<IReadOnlyList<AbstractHint>>? allGroupsCache;
         private IReadOnlyList<AbstractHint>? allHintsCache;
+        private long version;
 
         /// <summary>
         /// Occurs when the hint collection is modified (hints added, removed, or cleared).
@@ -30,12 +31,34 @@ namespace HintServiceMeow.Core.Models
         {
             get
             {
+                IReadOnlyList<IReadOnlyList<AbstractHint>>? snapshot = Volatile.Read(ref allGroupsCache);
+                if (snapshot is not null)
+                    return snapshot;
+
                 lock (collectionLock)
                 {
-                    if (allGroupsCache == null)
-                        allGroupsCache = hintGroups.Values.Select(x => x.ToList().AsReadOnly()).ToList().AsReadOnly();
+                    if (allGroupsCache is not null)
+                        return allGroupsCache;
 
-                    return allGroupsCache;
+                    int groupCount = hintGroups.Count;
+                    if (groupCount == 0)
+                    {
+                        snapshot = Array.Empty<IReadOnlyList<AbstractHint>>();
+                    }
+                    else
+                    {
+                        IReadOnlyList<AbstractHint>[] groups = new IReadOnlyList<AbstractHint>[groupCount];
+                        int idx = 0;
+                        foreach (List<AbstractHint> group in hintGroups.Values)
+                        {
+                            groups[idx++] = group.Count == 0 ? Array.Empty<AbstractHint>() : group.ToArray();
+                        }
+
+                        snapshot = groups;
+                    }
+
+                    Volatile.Write(ref allGroupsCache, snapshot);
+                    return snapshot;
                 }
             }
         }
@@ -47,15 +70,47 @@ namespace HintServiceMeow.Core.Models
         {
             get
             {
+                IReadOnlyList<AbstractHint>? snapshot = Volatile.Read(ref allHintsCache);
+                if (snapshot is not null)
+                    return snapshot;
+
                 lock (collectionLock)
                 {
-                    if (allHintsCache == null)
-                        allHintsCache = hintGroups.Values.SelectMany(x => x).ToList().AsReadOnly();
+                    if (allHintsCache is not null)
+                        return allHintsCache;
 
-                    return allHintsCache;
+                    int totalCount = 0;
+                    foreach (List<AbstractHint> group in hintGroups.Values)
+                        totalCount += group.Count;
+
+                    if (totalCount == 0)
+                    {
+                        snapshot = Array.Empty<AbstractHint>();
+                    }
+                    else
+                    {
+                        AbstractHint[] flat = new AbstractHint[totalCount];
+                        int offset = 0;
+                        foreach (List<AbstractHint> group in hintGroups.Values)
+                        {
+                            int count = group.Count;
+                            if (count > 0)
+                            {
+                                group.CopyTo(0, flat, offset, count);
+                                offset += count;
+                            }
+                        }
+
+                        snapshot = flat;
+                    }
+
+                    Volatile.Write(ref allHintsCache, snapshot);
+                    return snapshot;
                 }
             }
         }
+
+        internal long Version => Volatile.Read(ref version);
 
         /// <summary>
         /// Retrieves hints belonging to the specified assembly, or all hints if <paramref name="assemblyName"/> is <see langword="null"/>.
@@ -64,15 +119,15 @@ namespace HintServiceMeow.Core.Models
         /// <returns>A read-only list of matching hints.</returns>
         public IReadOnlyList<AbstractHint> GetHints(string? assemblyName)
         {
+            if (assemblyName is null)
+                return AllHints;
+
             lock (collectionLock)
             {
-                if (assemblyName is null)
-                    return hintGroups.Values.SelectMany(x => x).ToList().AsReadOnly();
+                if (!hintGroups.TryGetValue(assemblyName, out List<AbstractHint> collection) || collection.Count == 0)
+                    return Array.Empty<AbstractHint>();
 
-                if (!hintGroups.TryGetValue(assemblyName, out List<AbstractHint> collection))
-                    return new List<AbstractHint>().AsReadOnly();
-
-                return collection.ToList().AsReadOnly();
+                return collection.ToArray();
             }
         }
 
@@ -84,7 +139,81 @@ namespace HintServiceMeow.Core.Models
         /// <returns>A read-only list of hints that match both the assembly name and the predicate.</returns>
         public IReadOnlyList<AbstractHint> GetHints(string assemblyName, Func<AbstractHint, bool> predicate)
         {
-            return GetHints(assemblyName).Where(predicate).ToList().AsReadOnly();
+            IReadOnlyList<AbstractHint> snapshot = GetHints(assemblyName);
+            int count = snapshot.Count;
+            if (count == 0)
+                return Array.Empty<AbstractHint>();
+
+            List<AbstractHint>? matched = null;
+            for (int i = 0; i < count; i++)
+            {
+                AbstractHint hint = snapshot[i];
+                if (predicate(hint))
+                {
+                    matched ??= new List<AbstractHint>(4);
+                    matched.Add(hint);
+                }
+            }
+
+            return matched is null ? Array.Empty<AbstractHint>() : matched.ToArray();
+        }
+
+        internal AbstractHint? FindFirstById(string assemblyName, string id)
+        {
+            lock (collectionLock)
+            {
+                if (!hintGroups.TryGetValue(assemblyName, out List<AbstractHint> collection))
+                    return null;
+
+                for (int i = 0; i < collection.Count; i++)
+                {
+                    AbstractHint hint = collection[i];
+                    if (string.Equals(hint.Id, id, StringComparison.Ordinal))
+                        return hint;
+                }
+
+                return null;
+            }
+        }
+
+        internal AbstractHint? FindFirstByGuid(string assemblyName, Guid guid)
+        {
+            lock (collectionLock)
+            {
+                if (!hintGroups.TryGetValue(assemblyName, out List<AbstractHint> collection))
+                    return null;
+
+                for (int i = 0; i < collection.Count; i++)
+                {
+                    AbstractHint hint = collection[i];
+                    if (hint.Guid == guid)
+                        return hint;
+                }
+
+                return null;
+            }
+        }
+
+        internal IReadOnlyList<AbstractHint> GetHintsById(string assemblyName, string id)
+        {
+            lock (collectionLock)
+            {
+                if (!hintGroups.TryGetValue(assemblyName, out List<AbstractHint> collection) || collection.Count == 0)
+                    return Array.Empty<AbstractHint>();
+
+                List<AbstractHint>? matched = null;
+                for (int i = 0; i < collection.Count; i++)
+                {
+                    AbstractHint hint = collection[i];
+                    if (string.Equals(hint.Id, id, StringComparison.Ordinal))
+                    {
+                        matched ??= new List<AbstractHint>(4);
+                        matched.Add(hint);
+                    }
+                }
+
+                return matched is null ? Array.Empty<AbstractHint>() : matched.ToArray();
+            }
         }
 
         internal void AddHint(string assemblyName, AbstractHint hint)
@@ -93,14 +222,153 @@ namespace HintServiceMeow.Core.Models
             {
                 if (!hintGroups.TryGetValue(assemblyName, out List<AbstractHint> collection))
                 {
-                    collection = new List<AbstractHint>();
+                    collection = new List<AbstractHint>(4);
                     hintGroups.Add(assemblyName, collection);
                 }
 
                 collection.Add(hint);
+                InvalidateCachesLocked();
             }
 
-            OnCollectionChanged(new NotifyCollectionChangedEventArgs(NotifyCollectionChangedAction.Add, hint));
+            RaiseCollectionChanged(new NotifyCollectionChangedEventArgs(NotifyCollectionChangedAction.Add, hint));
+        }
+
+        internal void AddHints(string assemblyName, IReadOnlyList<AbstractHint> hints)
+        {
+            int count = hints.Count;
+            if (count == 0)
+                return;
+
+            lock (collectionLock)
+            {
+                if (!hintGroups.TryGetValue(assemblyName, out List<AbstractHint> collection))
+                {
+                    collection = new List<AbstractHint>(Math.Max(4, count));
+                    hintGroups.Add(assemblyName, collection);
+                }
+
+                for (int i = 0; i < count; i++)
+                {
+                    collection.Add(hints[i]);
+                }
+
+                InvalidateCachesLocked();
+            }
+
+            RaiseCollectionChanged(new NotifyCollectionChangedEventArgs(NotifyCollectionChangedAction.Reset));
+        }
+
+        internal int RemoveHints(string? assemblyName, IReadOnlyList<AbstractHint> hints)
+        {
+            int count = hints.Count;
+            if (count == 0)
+                return 0;
+
+            int removedCount = 0;
+
+            lock (collectionLock)
+            {
+                if (assemblyName is null)
+                {
+                    List<string>? emptyKeys = null;
+                    foreach (KeyValuePair<string, List<AbstractHint>> kvp in hintGroups)
+                    {
+                        List<AbstractHint> group = kvp.Value;
+                        for (int i = 0; i < count; i++)
+                        {
+                            if (group.Remove(hints[i]))
+                                removedCount++;
+                        }
+
+                        if (group.Count == 0)
+                        {
+                            emptyKeys ??= new List<string>(2);
+                            emptyKeys.Add(kvp.Key);
+                        }
+                    }
+
+                    if (emptyKeys is not null)
+                    {
+                        for (int i = 0; i < emptyKeys.Count; i++)
+                            hintGroups.Remove(emptyKeys[i]);
+                    }
+                }
+                else
+                {
+                    if (!hintGroups.TryGetValue(assemblyName, out List<AbstractHint> assemblyCollection))
+                        return 0;
+
+                    for (int i = 0; i < count; i++)
+                    {
+                        if (assemblyCollection.Remove(hints[i]))
+                            removedCount++;
+                    }
+
+                    if (assemblyCollection.Count == 0)
+                        hintGroups.Remove(assemblyName);
+                }
+
+                if (removedCount > 0)
+                    InvalidateCachesLocked();
+            }
+
+            if (removedCount > 0)
+            {
+                RaiseCollectionChanged(new NotifyCollectionChangedEventArgs(NotifyCollectionChangedAction.Reset));
+            }
+
+            return removedCount;
+        }
+
+        internal AbstractHint[] ReplaceHints(string assemblyName, IReadOnlyList<AbstractHint> newHints)
+        {
+            AbstractHint[] removed;
+            bool changed = false;
+
+            lock (collectionLock)
+            {
+                if (hintGroups.TryGetValue(assemblyName, out List<AbstractHint> assemblyCollection))
+                {
+                    removed = assemblyCollection.Count == 0 ? Array.Empty<AbstractHint>() : assemblyCollection.ToArray();
+                    if (removed.Length > 0)
+                        changed = true;
+                    assemblyCollection.Clear();
+                }
+                else
+                {
+                    removed = Array.Empty<AbstractHint>();
+                    assemblyCollection = null!;
+                }
+
+                int newCount = newHints.Count;
+                if (newCount > 0)
+                {
+                    if (assemblyCollection is null)
+                    {
+                        assemblyCollection = new List<AbstractHint>(Math.Max(4, newCount));
+                        hintGroups.Add(assemblyName, assemblyCollection);
+                    }
+
+                    for (int i = 0; i < newCount; i++)
+                        assemblyCollection.Add(newHints[i]);
+
+                    changed = true;
+                }
+                else if (assemblyCollection is not null)
+                {
+                    hintGroups.Remove(assemblyName);
+                }
+
+                if (changed)
+                    InvalidateCachesLocked();
+            }
+
+            if (changed)
+            {
+                RaiseCollectionChanged(new NotifyCollectionChangedEventArgs(NotifyCollectionChangedAction.Reset));
+            }
+
+            return removed;
         }
 
         internal bool RemoveHint(string? assemblyName, AbstractHint hint)
@@ -109,47 +377,134 @@ namespace HintServiceMeow.Core.Models
 
             lock (collectionLock)
             {
-                // If assemblyName is null, remove the hint from all groups.
                 if (assemblyName is null)
                 {
-                    foreach (List<AbstractHint>? collection in hintGroups.Values)
+                    List<string>? emptyKeys = null;
+                    foreach (KeyValuePair<string, List<AbstractHint>> kvp in hintGroups)
                     {
-                        if (collection.Remove(hint))
+                        if (kvp.Value.Remove(hint))
                         {
                             success = true;
+                            if (kvp.Value.Count == 0)
+                            {
+                                emptyKeys ??= new List<string>(2);
+                                emptyKeys.Add(kvp.Key);
+                            }
                         }
                     }
 
-                    // Remove all empty groups.
-                    foreach (string? key in hintGroups.Where(x => !x.Value.Any()).Select(x => x.Key).ToList())
+                    if (emptyKeys is not null)
                     {
-                        hintGroups.Remove(key);
+                        for (int i = 0; i < emptyKeys.Count; i++)
+                            hintGroups.Remove(emptyKeys[i]);
                     }
                 }
                 else
                 {
-                    // If assemblyName is not null, remove the hint from the specified group.
                     if (!hintGroups.TryGetValue(assemblyName, out List<AbstractHint> assemblyCollection))
                         return false;
 
                     if (assemblyCollection.Remove(hint))
                     {
                         success = true;
-                    }
-
-                    if (!assemblyCollection.Any())
-                    {
-                        hintGroups.Remove(assemblyName);
+                        if (assemblyCollection.Count == 0)
+                            hintGroups.Remove(assemblyName);
                     }
                 }
+
+                if (success)
+                    InvalidateCachesLocked();
             }
 
             if (success)
             {
-                OnCollectionChanged(new NotifyCollectionChangedEventArgs(NotifyCollectionChangedAction.Remove, hint));
+                RaiseCollectionChanged(new NotifyCollectionChangedEventArgs(NotifyCollectionChangedAction.Remove, hint));
             }
 
             return success;
+        }
+
+        internal AbstractHint? RemoveHintByGuid(string assemblyName, Guid guid)
+        {
+            AbstractHint? removed = null;
+
+            lock (collectionLock)
+            {
+                if (!hintGroups.TryGetValue(assemblyName, out List<AbstractHint> assemblyCollection))
+                    return null;
+
+                for (int i = 0; i < assemblyCollection.Count; i++)
+                {
+                    AbstractHint hint = assemblyCollection[i];
+                    if (hint.Guid == guid)
+                    {
+                        assemblyCollection.RemoveAt(i);
+                        removed = hint;
+                        break;
+                    }
+                }
+
+                if (removed is null)
+                    return null;
+
+                if (assemblyCollection.Count == 0)
+                    hintGroups.Remove(assemblyName);
+
+                InvalidateCachesLocked();
+            }
+
+            RaiseCollectionChanged(new NotifyCollectionChangedEventArgs(NotifyCollectionChangedAction.Remove, removed));
+            return removed;
+        }
+
+        internal List<AbstractHint>? RemoveHintsById(string assemblyName, string id)
+        {
+            List<AbstractHint>? removed = null;
+
+            lock (collectionLock)
+            {
+                if (!hintGroups.TryGetValue(assemblyName, out List<AbstractHint> assemblyCollection))
+                    return null;
+
+                int writeIdx = 0;
+                int count = assemblyCollection.Count;
+                for (int i = 0; i < count; i++)
+                {
+                    AbstractHint hint = assemblyCollection[i];
+                    if (string.Equals(hint.Id, id, StringComparison.Ordinal))
+                    {
+                        removed ??= new List<AbstractHint>(4);
+                        removed.Add(hint);
+                    }
+                    else
+                    {
+                        if (writeIdx != i)
+                            assemblyCollection[writeIdx] = hint;
+                        writeIdx++;
+                    }
+                }
+
+                if (removed is null)
+                    return null;
+
+                if (writeIdx == 0)
+                {
+                    hintGroups.Remove(assemblyName);
+                }
+                else
+                {
+                    assemblyCollection.RemoveRange(writeIdx, count - writeIdx);
+                }
+
+                InvalidateCachesLocked();
+            }
+
+            for (int i = 0; i < removed.Count; i++)
+            {
+                RaiseCollectionChanged(new NotifyCollectionChangedEventArgs(NotifyCollectionChangedAction.Remove, removed[i]));
+            }
+
+            return removed;
         }
 
         internal List<AbstractHint> RemoveHint(string? assemblyName, Func<AbstractHint, bool> predicate)
@@ -158,63 +513,90 @@ namespace HintServiceMeow.Core.Models
 
             lock (collectionLock)
             {
-                // If assemblyName is null, remove all hints that satisfy the predicate from all groups.
                 if (assemblyName is null)
                 {
-                    foreach (List<AbstractHint>? collection in hintGroups.Values)
+                    List<string>? emptyKeys = null;
+                    foreach (KeyValuePair<string, List<AbstractHint>> kvp in hintGroups)
                     {
-                        for (int i = 0; i < collection.Count; i++)
+                        List<AbstractHint> collection = kvp.Value;
+                        int writeIdx = 0;
+                        int count = collection.Count;
+
+                        for (int i = 0; i < count; i++)
                         {
                             AbstractHint hint = collection[i];
+                            if (predicate(hint))
+                            {
+                                updatedHints.Add(hint);
+                            }
+                            else
+                            {
+                                if (writeIdx != i)
+                                    collection[writeIdx] = hint;
+                                writeIdx++;
+                            }
+                        }
 
-                            if (!predicate(hint))
-                                continue;
-
-                            // If the hint satisfies the predicate, remove it from the collection.
-                            collection.RemoveAt(i);
-                            updatedHints.Add(hint);
-                            i--;
+                        if (writeIdx < count)
+                        {
+                            if (writeIdx == 0)
+                            {
+                                emptyKeys ??= new List<string>(2);
+                                emptyKeys.Add(kvp.Key);
+                            }
+                            else
+                            {
+                                collection.RemoveRange(writeIdx, count - writeIdx);
+                            }
                         }
                     }
 
-                    // Remove all empty groups.
-                    foreach (string? key in hintGroups.Where(x => !x.Value.Any()).Select(x => x.Key).ToList())
+                    if (emptyKeys is not null)
                     {
-                        hintGroups.Remove(key);
+                        for (int i = 0; i < emptyKeys.Count; i++)
+                            hintGroups.Remove(emptyKeys[i]);
                     }
                 }
                 else
                 {
-                    // If assemblyName is not null, remove all hints that satisfy the predicate from the specified group.
                     if (!hintGroups.TryGetValue(assemblyName, out List<AbstractHint> assemblyCollection))
                         return updatedHints;
 
-                    for (int i = 0; i < assemblyCollection.Count; i++)
+                    int writeIdx = 0;
+                    int count = assemblyCollection.Count;
+                    for (int i = 0; i < count; i++)
                     {
                         AbstractHint hint = assemblyCollection[i];
-
-                        if (!predicate(hint))
-                            continue;
-
-                        if (assemblyCollection.Remove(hint))
+                        if (predicate(hint))
                         {
                             updatedHints.Add(hint);
-                            i--;
+                        }
+                        else
+                        {
+                            if (writeIdx != i)
+                                assemblyCollection[writeIdx] = hint;
+                            writeIdx++;
                         }
                     }
 
-                    if (!assemblyCollection.Any())
+                    if (writeIdx < count)
                     {
-                        hintGroups.Remove(assemblyName);
+                        if (writeIdx == 0)
+                            hintGroups.Remove(assemblyName);
+                        else
+                            assemblyCollection.RemoveRange(writeIdx, count - writeIdx);
                     }
                 }
+
+                if (updatedHints.Count > 0)
+                    InvalidateCachesLocked();
             }
 
-            if (updatedHints.Any())
+            if (updatedHints.Count > 0)
             {
-                foreach (AbstractHint hint in updatedHints)
+                for (int i = 0; i < updatedHints.Count; i++)
                 {
-                    OnCollectionChanged(new NotifyCollectionChangedEventArgs(NotifyCollectionChangedAction.Remove, hint));
+                    RaiseCollectionChanged(new NotifyCollectionChangedEventArgs(NotifyCollectionChangedAction.Remove, updatedHints[i]));
                 }
             }
 
@@ -223,36 +605,68 @@ namespace HintServiceMeow.Core.Models
 
         internal void ClearHints(string? assemblyName)
         {
+            ClearHintsAndReturnRemoved(assemblyName);
+        }
+
+        internal AbstractHint[] ClearHintsAndReturnRemoved(string? assemblyName)
+        {
+            AbstractHint[] removed;
+
             lock (collectionLock)
             {
-                // If assemblyName is null, clear all groups.
                 if (assemblyName is null)
                 {
-                    hintGroups.Clear();
+                    int total = 0;
+                    foreach (List<AbstractHint> group in hintGroups.Values)
+                        total += group.Count;
+
+                    if (total == 0)
+                    {
+                        hintGroups.Clear();
+                        removed = Array.Empty<AbstractHint>();
+                    }
+                    else
+                    {
+                        removed = new AbstractHint[total];
+                        int offset = 0;
+                        foreach (List<AbstractHint> group in hintGroups.Values)
+                        {
+                            if (group.Count > 0)
+                            {
+                                group.CopyTo(0, removed, offset, group.Count);
+                                offset += group.Count;
+                            }
+                        }
+
+                        hintGroups.Clear();
+                    }
                 }
                 else
                 {
-                    // If assemblyName is not null, clear the specified group.
                     if (!hintGroups.TryGetValue(assemblyName, out List<AbstractHint> assemblyCollection))
-                        return;
+                        return Array.Empty<AbstractHint>();
 
+                    removed = assemblyCollection.Count == 0 ? Array.Empty<AbstractHint>() : assemblyCollection.ToArray();
                     assemblyCollection.Clear();
                     hintGroups.Remove(assemblyName);
                 }
+
+                InvalidateCachesLocked();
             }
 
-            OnCollectionChanged(new NotifyCollectionChangedEventArgs(NotifyCollectionChangedAction.Reset));
+            RaiseCollectionChanged(new NotifyCollectionChangedEventArgs(NotifyCollectionChangedAction.Reset));
+            return removed;
         }
 
-        private void OnCollectionChanged(NotifyCollectionChangedEventArgs argument)
+        private void InvalidateCachesLocked()
         {
-            lock (collectionLock)
-            {
-                // Clear caches on any collection change.
-                allGroupsCache = null;
-                allHintsCache = null;
-            }
+            Volatile.Write(ref version, version + 1);
+            Volatile.Write(ref allGroupsCache, null);
+            Volatile.Write(ref allHintsCache, null);
+        }
 
+        private void RaiseCollectionChanged(NotifyCollectionChangedEventArgs argument)
+        {
             CollectionChanged?.Invoke(this, argument);
         }
     }

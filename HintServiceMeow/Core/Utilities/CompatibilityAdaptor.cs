@@ -1,8 +1,8 @@
 ﻿namespace HintServiceMeow.Core.Utilities
 {
     using System;
+    using System.Collections.Concurrent;
     using System.Collections.Generic;
-    using System.Linq;
     using System.Threading.Tasks;
     using HintServiceMeow.Core.Enum;
     using HintServiceMeow.Core.Interface;
@@ -17,18 +17,21 @@
 
     /// <summary>
     /// Adapt raw unity rich text into HSM.
+    /// Uses a lock-free read cache and monotonic per-group versioning to prevent out-of-order
+    /// concurrent async completions from overwriting newer hints or resurrecting cleared hints.
     /// </summary>
     internal class CompatibilityAdaptor : ICompatibilityAdaptor, IDestructible
     {
-        internal static readonly HashSet<string> RegisteredAssemblies = new(); // All assemblies that used compatibility adaptor
-        private static readonly ICache<string, IReadOnlyList<Hint>> HintCache = new Cache<string, IReadOnlyList<Hint>>(500);
+        private static readonly ConcurrentDictionary<string, byte> RegisteredAssembliesMap = new();
+        private static readonly ConcurrentReadCache<string, IReadOnlyList<Hint>> HintCache = new(500, StringComparer.Ordinal);
 
-        private readonly Dictionary<string, ICoroutine> removeHandles = new();
+        private readonly object stateLock = new();
+        private readonly Dictionary<string, GroupState> groupStates = new();
         private readonly PlayerDisplay playerDisplay; // Initialize in constructor
         private readonly IPool<RichTextParser> richTextParserPool; // Initialize in constructor
         private readonly ICoroutineRunner coroutineRunner; // Initialize in constructor
 
-        private bool destructed; // To prevent multiple destruct calls
+        private volatile bool destructed; // To prevent multiple destruct calls
 
         internal CompatibilityAdaptor(
             PlayerDisplay playerDisplay,
@@ -40,19 +43,26 @@
             this.coroutineRunner = coroutineRunner ?? new UnityCoroutineRunner();
         }
 
+        internal static ICollection<string> RegisteredAssemblies => RegisteredAssembliesMap.Keys;
+
         void IDestructible.Destruct()
         {
             if (destructed)
                 return;
 
-            foreach (ICoroutine coroutine in removeHandles.Values)
-            {
-                coroutine.Kill(); // Stop all running coroutines
-            }
-
-            removeHandles.Clear(); // Clear the dictionary
-
             destructed = true; // Mark as destructed
+
+            lock (stateLock)
+            {
+                foreach (GroupState state in groupStates.Values)
+                {
+                    state.Version++;
+                    state.RemoveHandle?.Kill(); // Stop all running coroutines
+                    state.RemoveHandle = null;
+                }
+
+                groupStates.Clear(); // Clear the dictionary
+            }
         }
 
         public void ShowHint(CompatibilityAdaptorArg ev)
@@ -64,115 +74,201 @@
             string content = ev.Content ?? string.Empty;
             float duration = Math.Min(ev.Duration, float.MaxValue - 1f);
 
-            // Record the assembly that is using the compatibility adaptor
-            RegisteredAssemblies.Add(assemblyName);
+            // Record the assembly that is using the compatibility adaptor (thread-safe)
+            RegisteredAssembliesMap.TryAdd(assemblyName, 0);
 
-            if (Plugin.Instance.Config.DisabledCompatAdapter.Contains(assemblyName) // Config limitation
+            if (IsAssemblyDisabled(assemblyName) // Config limitation
                 || content.Length > ushort.MaxValue) // Length limitation
                 return;
 
             // Use internal assembly name to ensure safety
             string internalAssemblyName = "CompatibilityAdaptor-" + assemblyName;
 
-            // For negative duration or empty content, clear hint
+            if (destructed) // If the adaptor has been destructed, do not proceed
+                return;
+
+            // For negative duration or empty content, invalidate any in-flight async parse and clear hint
             if (duration <= 0f || string.IsNullOrEmpty(content))
             {
+                lock (stateLock)
+                {
+                    if (destructed)
+                        return;
+
+                    if (groupStates.TryGetValue(internalAssemblyName, out GroupState existing))
+                    {
+                        existing.Version++;
+                        existing.RemoveHandle?.Kill();
+                        existing.RemoveHandle = null;
+                    }
+                    else
+                    {
+                        groupStates[internalAssemblyName] = new GroupState { Version = 1 };
+                    }
+                }
+
                 playerDisplay.InternalClearHint(internalAssemblyName);
                 playerDisplay.ForceUpdate();
                 return;
             }
 
+            long requestVersion;
+
             // Clear hint after duration + 0.1 seconds
-            if (destructed) // If the adaptor has been destructed, do not proceed
-                return;
+            lock (stateLock)
+            {
+                if (destructed)
+                    return;
 
-            if (removeHandles.TryGetValue(internalAssemblyName, out ICoroutine oldHandle))
-                oldHandle.Kill(); // Stop the previous coroutine if exists
-
-            // Start a new coroutine to remove the hint after the duration
-            removeHandles[internalAssemblyName] =
-                coroutineRunner.CallAfter(TimeSpan.FromSeconds(duration + 0.1f), () =>
+                if (!groupStates.TryGetValue(internalAssemblyName, out GroupState state))
                 {
-                    playerDisplay.InternalClearHint(internalAssemblyName);
-                    playerDisplay.ForceUpdate();
-                    removeHandles.Remove(internalAssemblyName);
+                    state = new GroupState();
+                    groupStates[internalAssemblyName] = state;
+                }
+
+                state.RemoveHandle?.Kill(); // Stop the previous coroutine if exists
+                requestVersion = ++state.Version;
+
+                // Capture exact requestVersion so an older timer never clears a newer hint
+                long capturedVersion = requestVersion;
+                state.RemoveHandle = coroutineRunner.CallAfter(TimeSpan.FromSeconds(duration + 0.1f), () =>
+                {
+                    bool shouldClear = false;
+                    lock (stateLock)
+                    {
+                        if (!destructed
+                            && groupStates.TryGetValue(internalAssemblyName, out GroupState current)
+                            && current.Version == capturedVersion)
+                        {
+                            current.RemoveHandle = null;
+                            shouldClear = true;
+                        }
+                    }
+
+                    if (shouldClear)
+                    {
+                        playerDisplay.InternalClearHint(internalAssemblyName);
+                        playerDisplay.ForceUpdate();
+                    }
                 });
+            }
 
             DateTime expireTime = DateTime.Now.AddSeconds(Math.Min(duration, 5f)); // Wait for at most 5 second and at least the duration
 
-            // Start new remove action, remove after the Duration
-            _ = InternalShowHint(internalAssemblyName, content, expireTime);
+            // Start new show action with monotonic version guard
+            _ = InternalShowHint(internalAssemblyName, content, expireTime, requestVersion);
         }
 
-        private async Task InternalShowHint(string internalAssemblyName, string content, DateTime expireTime)
+        private static bool IsAssemblyDisabled(string assemblyName)
+        {
+            List<string>? disabled = Plugin.Instance?.Config?.DisabledCompatAdapter;
+            if (disabled is null)
+                return false;
+
+            for (int i = 0; i < disabled.Count; i++)
+            {
+                if (string.Equals(disabled[i], assemblyName, StringComparison.Ordinal))
+                    return true;
+            }
+
+            return false;
+        }
+
+        private async Task InternalShowHint(string internalAssemblyName, string content, DateTime expireTime, long requestVersion)
         {
             try
             {
-                // Check if the hint is already cached
+                if (destructed)
+                    return;
+
+                // Check if the hint is already cached (lock-free read)
                 if (HintCache.TryGet(content, out IReadOnlyList<Hint> cachedHintList))
                 {
-                    ReplaceHint(internalAssemblyName, cachedHintList);
+                    ReplaceHintIfCurrent(internalAssemblyName, cachedHintList, requestVersion);
                     return;
                 }
 
-                // Parse the content to hints
-                IReadOnlyList<Hint> hintList = await ConcurrentTaskDispatcher.Instance.
-                    Enqueue(() => Task.FromResult(ParseRichTextToHints(content)))
+                // Parse the content to hints off the caller thread
+                IReadOnlyList<Hint> hintList = await ConcurrentTaskDispatcher.Instance
+                    .Enqueue(() => Task.FromResult(ParseRichTextToHints(content)))
                     .ConfigureAwait(false);
 
                 // Add result to cache
                 HintCache.Add(content, hintList);
 
-                // Update if the content is not outdated
-                if (DateTime.Now < expireTime)
+                // Update only if adaptor is alive, content is not expired, and no newer ShowHint superseded this request
+                if (!destructed && DateTime.Now < expireTime)
                 {
-                    ReplaceHint(internalAssemblyName, hintList);
+                    ReplaceHintIfCurrent(internalAssemblyName, hintList, requestVersion);
                 }
             }
             catch (Exception ex)
             {
-                // Make sure to clear hint if error occurs
-                playerDisplay.InternalClearHint(internalAssemblyName);
+                // Make sure to clear hint only if this request is still the active version
+                if (!destructed && IsVersionCurrent(internalAssemblyName, requestVersion))
+                    playerDisplay.InternalClearHint(internalAssemblyName);
                 Logger.Instance.Error($"Error while generating hint for {internalAssemblyName}: {ex}");
             }
         }
 
-        private void ReplaceHint(string assemblyName, IReadOnlyList<Hint> hints)
+        private bool IsVersionCurrent(string internalAssemblyName, long requestVersion)
         {
-            playerDisplay.InternalClearHint(assemblyName);
-            foreach (Hint hint in hints)
-                playerDisplay.InternalAddHint(assemblyName, hint);
-            playerDisplay.ForceUpdate();// Since all the CompatibilityAdaptor hint is not synced, we need to force update
+            lock (stateLock)
+            {
+                return !destructed
+                    && groupStates.TryGetValue(internalAssemblyName, out GroupState state)
+                    && state.Version == requestVersion;
+            }
+        }
+
+        private void ReplaceHintIfCurrent(string assemblyName, IReadOnlyList<Hint> hints, long requestVersion)
+        {
+            if (!IsVersionCurrent(assemblyName, requestVersion))
+                return;
+
+            playerDisplay.InternalReplaceHints(assemblyName, hints);
+            playerDisplay.ForceUpdate(); // Since all the CompatibilityAdaptor hint is not synced, we need to force update
         }
 
         private IReadOnlyList<Hint> ParseRichTextToHints(string content)
         {
             RichTextParser parser = richTextParserPool.Rent();
-            IReadOnlyList<LineInfo> lineInfoList = parser.ParseText(content, 40);
-            richTextParserPool.Return(parser);
-
-            if (lineInfoList.IsEmpty())
+            IReadOnlyList<LineInfo> lineInfoList;
+            try
             {
-                return new List<Hint>();
+                lineInfoList = parser.ParseTextReadOnly(content, 40);
+            }
+            finally
+            {
+                richTextParserPool.Return(parser);
             }
 
-            float totalHeight = lineInfoList.Sum(x => x.Height);
-            float accumulatedHeight = 0f;
-            List<Hint> result = new(lineInfoList.Count);
+            int lineCount = lineInfoList.Count;
+            if (lineCount == 0)
+                return Array.Empty<Hint>();
 
-            foreach (LineInfo lineInfo in lineInfoList)
+            float totalHeight = 0f;
+            for (int i = 0; i < lineCount; i++)
+                totalHeight += lineInfoList[i].Height;
+
+            float accumulatedHeight = 0f;
+            List<Hint> result = new(lineCount);
+
+            for (int i = 0; i < lineCount; i++)
             {
+                LineInfo lineInfo = lineInfoList[i];
+
                 // If not empty line, then add hint
-                if (!string.IsNullOrEmpty(lineInfo.RawText.Trim()) && !lineInfo.Characters.IsEmpty())
+                if (!string.IsNullOrWhiteSpace(lineInfo.RawText) && lineInfo.Characters.Count > 0)
                 {
                     result.Add(new Hint
                     {
                         Text = lineInfo.RawText,
                         XCoordinate = lineInfo.Pos,
-                        YCoordinate = 700 - (totalHeight / 2) + lineInfo.Height + accumulatedHeight,
+                        YCoordinate = 700f - (totalHeight * 0.5f) + lineInfo.Height + accumulatedHeight,
                         YCoordinateAlign = HintVerticalAlign.Bottom,
                         Alignment = lineInfo.Alignment,
-                        FontSize = (int)lineInfo.Characters.First().FontSize,
+                        FontSize = (int)lineInfo.Characters[0].FontSize,
                         SyncSpeed = HintSyncSpeed.UnSync, // To make sure that when the compatibility adaptor is clearing the previous hint, the player display will not be updated
                     });
                 }
@@ -180,7 +276,14 @@
                 accumulatedHeight += lineInfo.Height;
             }
 
-            return result.AsReadOnly();
+            return result.ToArray();
+        }
+
+        private sealed class GroupState
+        {
+            public ICoroutine? RemoveHandle { get; set; }
+
+            public long Version { get; set; }
         }
     }
 }

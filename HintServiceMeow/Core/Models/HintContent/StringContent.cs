@@ -1,5 +1,7 @@
 namespace HintServiceMeow.Core.Models.HintContent
 {
+    using System;
+    using System.Threading;
     using HintServiceMeow.Core.Models.Arguments;
 
     /// <summary>
@@ -24,13 +26,12 @@ namespace HintServiceMeow.Core.Models.HintContent
         /// </summary>
         public string? Text
         {
-            get => text;
+            get => Volatile.Read(ref text);
             set
             {
-                if (text == value)
+                string? previous = Interlocked.Exchange(ref text, value);
+                if (string.Equals(previous, value, StringComparison.Ordinal))
                     return;
-
-                text = value;
 
                 OnUpdated();
             }
@@ -40,7 +41,7 @@ namespace HintServiceMeow.Core.Models.HintContent
         /// Returns the current text for this content.
         /// </summary>
         /// <returns>The current text string, or <see langword="null"/> if none is set.</returns>
-        public override string? GetText() => Text;
+        public override string? GetText() => Volatile.Read(ref text);
 
         /// <summary>
         /// No-op for static string content; updates are driven by directly setting <see cref="Text"/>.

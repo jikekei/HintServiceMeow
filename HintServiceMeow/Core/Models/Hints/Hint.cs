@@ -1,17 +1,23 @@
 namespace HintServiceMeow.Core.Models.Hints
 {
+    using System.Runtime.CompilerServices;
+    using System.Threading;
     using HintServiceMeow.Core.Enum;
+    using HintServiceMeow.Core.Models.Parser;
 
     /// <summary>
     /// Represents a hint displayed at a fixed position on the player's screen.
     /// </summary>
     public class Hint : AbstractHint
     {
-        private HintAlignment alignment = HintAlignment.Center;
-        private HintVerticalAlign yCoordinateAlign = HintVerticalAlign.Middle;
+        private int alignment = (int)HintAlignment.Center;
+        private int yCoordinateAlign = (int)HintVerticalAlign.Middle;
 
-        private float xCoordinate = 0;
-        private float yCoordinate = 700;
+        private float xCoordinate = 0f;
+        private float yCoordinate = 700f;
+
+        private CachedHintFragment? cachedFragment;
+        private string? lastObservedRawText;
 
         #region Constructors
 
@@ -29,35 +35,19 @@ namespace HintServiceMeow.Core.Models.Hints
         public Hint(Hint hint)
             : base(hint)
         {
-            Lock.EnterWriteLock();
-            try
-            {
-                yCoordinate = hint.yCoordinate;
-                xCoordinate = hint.xCoordinate;
-                alignment = hint.alignment;
-                yCoordinateAlign = hint.yCoordinateAlign;
-            }
-            finally
-            {
-                Lock.ExitWriteLock();
-            }
+            yCoordinate = Volatile.Read(ref hint.yCoordinate);
+            xCoordinate = Volatile.Read(ref hint.xCoordinate);
+            alignment = Volatile.Read(ref hint.alignment);
+            yCoordinateAlign = Volatile.Read(ref hint.yCoordinateAlign);
         }
 
         internal Hint(DynamicHint hint, float x, float y)
             : base(hint)
         {
-            Lock.EnterWriteLock();
-            try
-            {
-                yCoordinate = y;
-                xCoordinate = x;
-                alignment = HintAlignment.Center;
-                yCoordinateAlign = HintVerticalAlign.Bottom;
-            }
-            finally
-            {
-                Lock.ExitWriteLock();
-            }
+            yCoordinate = y;
+            xCoordinate = x;
+            alignment = (int)HintAlignment.Center;
+            yCoordinateAlign = (int)HintVerticalAlign.Bottom;
         }
         #endregion
 
@@ -67,33 +57,13 @@ namespace HintServiceMeow.Core.Models.Hints
         /// </summary>
         public float YCoordinate
         {
-            get
-            {
-                Lock.EnterReadLock();
-                try
-                {
-                    return yCoordinate;
-                }
-                finally
-                {
-                    Lock.ExitReadLock();
-                }
-            }
+            get => Volatile.Read(ref yCoordinate);
 
             set
             {
-                Lock.EnterWriteLock();
-                try
-                {
-                    if (yCoordinate.Equals(value))
-                        return;
-
-                    yCoordinate = value;
-                }
-                finally
-                {
-                    Lock.ExitWriteLock();
-                }
+                float prev = Interlocked.Exchange(ref yCoordinate, value);
+                if (prev.Equals(value))
+                    return;
 
                 OnHintUpdated(nameof(YCoordinate));
             }
@@ -105,33 +75,13 @@ namespace HintServiceMeow.Core.Models.Hints
         /// </summary>
         public float XCoordinate
         {
-            get
-            {
-                Lock.EnterReadLock();
-                try
-                {
-                    return xCoordinate;
-                }
-                finally
-                {
-                    Lock.ExitReadLock();
-                }
-            }
+            get => Volatile.Read(ref xCoordinate);
 
             set
             {
-                Lock.EnterWriteLock();
-                try
-                {
-                    if (xCoordinate.Equals(value))
-                        return;
-
-                    xCoordinate = value;
-                }
-                finally
-                {
-                    Lock.ExitWriteLock();
-                }
+                float prev = Interlocked.Exchange(ref xCoordinate, value);
+                if (prev.Equals(value))
+                    return;
 
                 OnHintUpdated(nameof(XCoordinate));
             }
@@ -142,33 +92,13 @@ namespace HintServiceMeow.Core.Models.Hints
         /// </summary>
         public HintAlignment Alignment
         {
-            get
-            {
-                Lock.EnterReadLock();
-                try
-                {
-                    return alignment;
-                }
-                finally
-                {
-                    Lock.ExitReadLock();
-                }
-            }
+            get => (HintAlignment)Volatile.Read(ref alignment);
 
             set
             {
-                Lock.EnterWriteLock();
-                try
-                {
-                    if (alignment == value)
-                        return;
-
-                    alignment = value;
-                }
-                finally
-                {
-                    Lock.ExitWriteLock();
-                }
+                int newVal = (int)value;
+                if (Interlocked.Exchange(ref alignment, newVal) == newVal)
+                    return;
 
                 OnHintUpdated(nameof(Alignment));
             }
@@ -179,36 +109,35 @@ namespace HintServiceMeow.Core.Models.Hints
         /// </summary>
         public HintVerticalAlign YCoordinateAlign
         {
-            get
-            {
-                Lock.EnterReadLock();
-                try
-                {
-                    return yCoordinateAlign;
-                }
-                finally
-                {
-                    Lock.ExitReadLock();
-                }
-            }
+            get => (HintVerticalAlign)Volatile.Read(ref yCoordinateAlign);
 
             set
             {
-                Lock.EnterWriteLock();
-                try
-                {
-                    if (yCoordinateAlign == value)
-                        return;
-
-                    yCoordinateAlign = value;
-                }
-                finally
-                {
-                    Lock.ExitWriteLock();
-                }
+                int newVal = (int)value;
+                if (Interlocked.Exchange(ref yCoordinateAlign, newVal) == newVal)
+                    return;
 
                 OnHintUpdated(nameof(YCoordinateAlign));
             }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal CachedHintFragment? GetCachedFragment() => Volatile.Read(ref cachedFragment);
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal void SetCachedFragment(CachedHintFragment? fragment) => Volatile.Write(ref cachedFragment, fragment);
+
+        /// <summary>
+        /// Two-hit admission check: returns true if this hint's raw text reference was already observed
+        /// unchanged on a previous render, indicating a stable hint worth caching its rendered fragment.
+        /// </summary>
+        /// <param name="rawText">Current raw text reference.</param>
+        /// <returns>True when the hint is stable across renders.</returns>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal bool ShouldPromoteRenderCache(string rawText)
+        {
+            string? previous = Interlocked.Exchange(ref lastObservedRawText, rawText);
+            return ReferenceEquals(previous, rawText);
         }
 
         /// <summary>
@@ -223,8 +152,17 @@ namespace HintServiceMeow.Core.Models.Hints
 
             this.xCoordinate = x;
             this.yCoordinate = y;
-            this.alignment = HintAlignment.Center;
-            this.yCoordinateAlign = HintVerticalAlign.Bottom;
+            this.alignment = (int)HintAlignment.Center;
+            this.yCoordinateAlign = (int)HintVerticalAlign.Bottom;
+            this.cachedFragment = null;
+            this.lastObservedRawText = null;
+        }
+
+        internal override void ResetFields()
+        {
+            base.ResetFields();
+            this.cachedFragment = null;
+            this.lastObservedRawText = null;
         }
     }
 }

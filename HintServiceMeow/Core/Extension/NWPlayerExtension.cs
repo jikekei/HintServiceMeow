@@ -21,13 +21,13 @@ namespace HintServiceMeow.Core.Extension
         /// </summary>
         /// <param name="player">The LabApi player to show the hint on.</param>
         /// <param name="hint">The hint to add.</param>
-        public static void AddHint(this LabApi.Features.Wrappers.Player player, AbstractHint hint) => PlayerDisplay.Get(player).InternalAddHint(Assembly.GetCallingAssembly().FullName, hint);
+        public static void AddHint(this LabApi.Features.Wrappers.Player player, AbstractHint hint) => PlayerDisplay.Get(player).InternalAddHint(PlayerDisplay.GetCachedAssemblyName(Assembly.GetCallingAssembly()), hint);
 
         /// <summary>
         /// Removes a hint from the specified LabApi player's display.
         /// </summary>
         /// <param name="player">The LabApi player whose hint is removed.</param>
         /// <param name="hint">The hint to remove.</param>
-        public static void RemoveHint(this LabApi.Features.Wrappers.Player player, AbstractHint hint) => PlayerDisplay.Get(player).InternalRemoveHint(Assembly.GetCallingAssembly().FullName, hint);
+        public static void RemoveHint(this LabApi.Features.Wrappers.Player player, AbstractHint hint) => PlayerDisplay.Get(player).InternalRemoveHint(PlayerDisplay.GetCachedAssemblyName(Assembly.GetCallingAssembly()), hint);
     }
 }

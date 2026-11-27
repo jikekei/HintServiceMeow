@@ -16,6 +16,7 @@ namespace HintServiceMeow.UI.Utilities
         private const string HintGroupId = "HSM_CommonHint";
 
         #region Common Hints
+        private readonly PlayerDisplay playerDisplay;
         private readonly TaskScheduler itemHintsHideScheduler;
 
         private readonly List<Hint> itemHints =
@@ -86,22 +87,23 @@ namespace HintServiceMeow.UI.Utilities
         internal CommonHint(ReferenceHub referenceHub)
         {
             ReferenceHub = referenceHub;
+            playerDisplay = PlayerDisplay.Get(referenceHub);
 
             itemHintsHideScheduler = new TaskScheduler();
             mapHintsHideScheduler = new TaskScheduler();
             roleHintsHideScheduler = new TaskScheduler();
 
-            itemHintsHideScheduler.Start(TimeSpan.Zero, () => itemHints.ForEach(x => x.Hide = true));
-            mapHintsHideScheduler.Start(TimeSpan.Zero, () => mapHints.ForEach(x => x.Hide = true));
-            roleHintsHideScheduler.Start(TimeSpan.Zero, () => roleHints.ForEach(x => x.Hide = true));
+            itemHintsHideScheduler.Start(TimeSpan.Zero, () => HideAll(itemHints));
+            mapHintsHideScheduler.Start(TimeSpan.Zero, () => HideAll(mapHints));
+            roleHintsHideScheduler.Start(TimeSpan.Zero, () => HideAll(roleHints));
 
             // Add hint
-            foreach (Hint itemHint in itemHints)
-                PlayerDisplay.InternalAddHint(HintGroupId, itemHint);
-            foreach (Hint mapHint in mapHints)
-                PlayerDisplay.InternalAddHint(HintGroupId, mapHint);
-            foreach (Hint roleHint in roleHints)
-                PlayerDisplay.InternalAddHint(HintGroupId, roleHint);
+            for (int i = 0; i < itemHints.Count; i++)
+                playerDisplay.InternalAddHint(HintGroupId, itemHints[i]);
+            for (int i = 0; i < mapHints.Count; i++)
+                playerDisplay.InternalAddHint(HintGroupId, mapHints[i]);
+            for (int i = 0; i < roleHints.Count; i++)
+                playerDisplay.InternalAddHint(HintGroupId, roleHints[i]);
         }
         #endregion
 
@@ -110,11 +112,15 @@ namespace HintServiceMeow.UI.Utilities
 
         private ReferenceHub ReferenceHub { get; }
 
-        private PlayerDisplay PlayerDisplay => PlayerDisplay.Get(ReferenceHub);
+        private PlayerDisplay PlayerDisplay => playerDisplay;
         #endregion
 
         void Core.Interface.IDestructible.Destruct()
         {
+            ((Core.Interface.IDestructible)itemHintsHideScheduler).Destruct();
+            ((Core.Interface.IDestructible)mapHintsHideScheduler).Destruct();
+            ((Core.Interface.IDestructible)roleHintsHideScheduler).Destruct();
+
             PlayerDisplay.InternalClearHint(HintGroupId);
         }
 
@@ -228,7 +234,7 @@ namespace HintServiceMeow.UI.Utilities
         {
             mapHintsHideScheduler.Invoke(time, DelayType.Override);
 
-            mapHints.ForEach(x => x.Hide = true);
+            HideAll(mapHints);
 
             mapHints[0].Text = roomName;
             mapHints[0].Hide = false;
@@ -291,7 +297,7 @@ namespace HintServiceMeow.UI.Utilities
         {
             roleHintsHideScheduler.Invoke(time, DelayType.Override);
 
-            roleHints.ForEach(x => x.Hide = true);
+            HideAll(roleHints);
 
             roleHints[0].Text = roleName;
             roleHints[0].Hide = false;
@@ -335,11 +341,11 @@ namespace HintServiceMeow.UI.Utilities
         /// <param name="time">The duration in seconds to show each hint.</param>
         public void ShowOtherHint(string[] messages, float time)
         {
-            foreach (string message in messages)
+            for (int i = 0; i < messages.Length; i++)
             {
                 DynamicHint dynamicHint = new()
                 {
-                    Text = message,
+                    Text = messages[i],
                     TopBoundary = 400,
                     BottomBoundary = 1000,
                     TargetY = 700,
@@ -352,5 +358,13 @@ namespace HintServiceMeow.UI.Utilities
         #endregion Common Other Hints Methods
 
         #endregion Common Hint Methods
+
+        private static void HideAll(List<Hint> hints)
+        {
+            for (int i = 0; i < hints.Count; i++)
+            {
+                hints[i].Hide = true;
+            }
+        }
     }
 }

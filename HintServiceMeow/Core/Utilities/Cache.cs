@@ -2,13 +2,14 @@
 {
     using System;
     using System.Collections.Generic;
+    using System.Runtime.CompilerServices;
     using HintServiceMeow.Core.Interface;
 
     internal class Cache<TKey, TItem> : ICache<TKey, TItem>
     {
         private readonly object cacheLock = new();
 
-        private readonly Dictionary<TKey, CacheItem> cache = [];
+        private readonly Dictionary<TKey, CacheItem> cache;
         private readonly CacheItem removeQueueHead;
         private readonly int maxSize;
 
@@ -16,6 +17,8 @@
         {
             if (maxSize < 1)
                 throw new ArgumentOutOfRangeException(nameof(maxSize), "Cache size must be greater than 0.");
+
+            cache = new Dictionary<TKey, CacheItem>(Math.Min(maxSize, 256));
 
             removeQueueHead = new CacheItem(default!, default!);
             removeQueueHead.PrevItem = removeQueueHead;
@@ -29,29 +32,33 @@
             if (key is null)
                 throw new ArgumentNullException(nameof(key));
 
-            CacheItem item = new(key, data);
-
             lock (cacheLock)
             {
-                // Remove the old item
+                // Update in-place and promote to MRU without allocating a new node
                 if (cache.TryGetValue(key, out CacheItem oldItem))
                 {
-                    RemoveFromList(oldItem);
-                    cache.Remove(oldItem.Key);
+                    oldItem.Data = data;
+                    MoveToFront(oldItem);
+                    return;
+                }
+
+                // Recycle the LRU node when at capacity to achieve zero steady-state allocations
+                CacheItem item;
+                if (cache.Count >= maxSize)
+                {
+                    item = removeQueueHead.PrevItem;
+                    RemoveFromList(item);
+                    cache.Remove(item.Key);
+                    item.Key = key;
+                    item.Data = data;
+                }
+                else
+                {
+                    item = new CacheItem(key, data);
                 }
 
                 cache.Add(key, item);
-
-                // Inset into queue
                 InsertToList(item);
-
-                // If reach maximum capacity, remove the oldest item
-                if (cache.Count > maxSize)
-                {
-                    CacheItem lastItem = removeQueueHead.PrevItem;
-                    RemoveFromList(lastItem);
-                    cache.Remove(lastItem.Key);
-                }
             }
         }
 
@@ -62,9 +69,7 @@
             {
                 if (cache.TryGetValue(key, out CacheItem cachedItem))
                 {
-                    RemoveFromList(cachedItem);// Remove from queue
-                    InsertToList(cachedItem);// Insert to the front
-
+                    MoveToFront(cachedItem);
                     item = cachedItem.Data;
                     return true;
                 }
@@ -92,9 +97,20 @@
         }
 #nullable restore
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void MoveToFront(CacheItem item)
+        {
+            if (ReferenceEquals(removeQueueHead.NextItem, item))
+                return;
+
+            RemoveFromList(item);
+            InsertToList(item);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private void RemoveFromList(CacheItem? item)
         {
-            if (item == null || item == removeQueueHead)
+            if (item == null || ReferenceEquals(item, removeQueueHead))
                 return;
 
             item.PrevItem.NextItem = item.NextItem;
@@ -105,19 +121,21 @@
         /// Insert an item to the first place of the remove queue.
         /// </summary>
         /// <param name="item">The item to be inserted.</param>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private void InsertToList(CacheItem item)
         {
+            CacheItem first = removeQueueHead.NextItem;
             item.PrevItem = removeQueueHead;
-            item.NextItem = removeQueueHead.NextItem;
-            item.NextItem.PrevItem = item;
-            item.PrevItem.NextItem = item;
+            item.NextItem = first;
+            first.PrevItem = item;
+            removeQueueHead.NextItem = item;
         }
 
-        private class CacheItem(TKey key, TItem data)
+        private sealed class CacheItem(TKey key, TItem data)
         {
-            public TKey Key { get; } = key;
+            public TKey Key { get; set; } = key;
 
-            public TItem Data { get; } = data;
+            public TItem Data { get; set; } = data;
 
             public CacheItem PrevItem { get; set; } = null!;
 

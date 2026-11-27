@@ -2,9 +2,8 @@
 {
     using System;
     using System.Collections.Generic;
-    using System.Linq;
+    using System.Runtime.CompilerServices;
     using System.Text;
-    using System.Text.RegularExpressions;
     using HintServiceMeow.Core.Enum;
     using HintServiceMeow.Core.Interface;
     using HintServiceMeow.Core.Models.Parser;
@@ -16,19 +15,39 @@
     internal class RichTextParser
     {
         private const float DefaultFontSize = 40f;
+        private const int LineInfoCacheGenerationCapacity = 2048;
+        private const int MetricCacheGenerationCapacity = 2048;
 
-        private static readonly ICache<ValueTuple<string, float, HintAlignment>, IReadOnlyList<LineInfo>> Cache = new Cache<ValueTuple<string, float, HintAlignment>, IReadOnlyList<LineInfo>>(1000);
+        private static readonly ConcurrentReadCache<RichTextCacheKey, LineInfo[]> LineInfoCache = new(LineInfoCacheGenerationCapacity, RichTextCacheKeyComparer.Instance);
+        private static readonly ConcurrentReadCache<MetricCacheKey, LineMetric[]> MetricCache = new(MetricCacheGenerationCapacity, MetricCacheKeyComparer.Instance);
+        private static readonly float[] ScriptScaleTable =
+        [
+            1f,
+            0.5f,
+            0.25f,
+            0.125f,
+            0.0625f,
+            0.03125f,
+            0.015625f,
+            0.0078125f,
+            0.00390625f,
+        ];
 
         // Lock
         private readonly object parserLock = new();
 
         private readonly StringBuilder currentRawLineText = new(100);
 
-        private readonly Stack<float> fontSizeStack = new();
-        private readonly List<CaseStyle> caseStyleStack = [];
-        private readonly List<ScriptStyle> scriptStyles = [];
+        private readonly Stack<float> fontSizeStack = new(8);
+        private readonly List<CaseStyle> caseStyleStack = new(4);
+        private readonly List<ScriptStyle> scriptStyles = new(4);
 
-        private readonly Stack<HintAlignment> hintAlignmentStack = new();
+        private readonly Stack<HintAlignment> hintAlignmentStack = new(4);
+
+        // Reusable scratch buffers to minimize per-parse list allocations
+        private readonly List<LineInfo> linesScratch = new(8);
+        private readonly List<LineMetric> metricsScratch = new(8);
+        private readonly List<CharacterInfo> charsScratch = new(64);
 
         // Handling
         private int index;
@@ -37,6 +56,9 @@
         private float pos;
         private float lineHeight = float.MinValue;
         private bool hasLineHeight;
+        private float currentLineWidth;
+        private float currentLineMaxHeight = float.MinValue;
+        private int currentLineCharCount;
 
         // Line status
         private HintAlignment currentLineAlignment = HintAlignment.Center; // Used since line alignment apply to entire line but can affect multiple line
@@ -44,107 +66,18 @@
         // Character status
         private float vOffset;
         private TextStyle style = TextStyle.Normal;
+        private float currentFontSize = DefaultFontSize;
+        private CaseStyle currentCaseStyle = CaseStyle.Smallcaps;
+        private int superscriptCount;
+        private int subscriptCount;
 
         public IReadOnlyList<LineInfo> ParseText(string? text, int size = 20, HintAlignment alignment = HintAlignment.Center)
         {
             if (text is null)
                 return new List<LineInfo>().AsReadOnly();
 
-            ValueTuple<string, float, HintAlignment> cacheKey = ValueTuple.Create(text, size, alignment);
-
-            // Check cache
-            if (Cache.TryGet(cacheKey, out IReadOnlyList<LineInfo> cachedResult))
-            {
-                return new List<LineInfo>(cachedResult);
-            }
-
-            // Replace linebreak
-            text = text
-                .Replace("<br>", "\n")
-                .Replace("\\n", "\n");
-
-            List<LineInfo> lines = [];
-            List<CharacterInfo> currentChInfos = [];
-
-            lock (parserLock)
-            {
-                ClearStatus();
-
-                if (alignment != HintAlignment.Center)
-                    hintAlignmentStack.Push(alignment);
-
-                fontSizeStack.Push(size);
-                caseStyleStack.Add(CaseStyle.Smallcaps);
-
-                int lastIndex = 0;
-
-                while (index < text.Length)
-                {
-                    if (lastIndex <= index)
-                    {
-                        currentRawLineText.Append(text.Substring(lastIndex, index - lastIndex + 1));
-                        lastIndex = index + 1;
-                    }
-
-                    // Check if the character is the start of a tag
-                    if (CheckTag(text))
-                    {
-                        continue;
-                    }
-
-                    float overflowValue = 0; // Temporarily remove overflow detection since it is not working properly
-
-                    // float currentWidth = !currentChInfos.Any() ? 0 : currentChInfos.Sum(x => x.Width);
-                    // float overflowValue = _currentLineAlignment switch
-                    // {
-                    //     HintAlignment.Center => currentWidth / 2 + _pos,
-                    //     HintAlignment.Left => -1200 + currentWidth + _pos,
-                    //     HintAlignment.Right => 1200 + _pos,
-                    //     _ => 0,
-                    // };
-
-                    // Try change line
-                    if (text[index] == '\n' || overflowValue > 1200)
-                    {
-                        if (text[index] == '\n')
-                            currentChInfos.Add(GetChInfo('\n'));// Add \n if the line break at \n
-
-                        // Create new line info
-                        lines.Add(GetLineInfo(currentChInfos, currentLineAlignment));
-
-                        // Clear character list
-                        currentChInfos = [];
-
-                        // Set default alignment for next line
-                        currentLineAlignment = hintAlignmentStack.Any() ? hintAlignmentStack.Peek() : HintAlignment.Center;
-
-                        // Clear line status
-                        ClearLineStatus();
-
-                        // Goto next character
-                        index++;
-
-                        continue;
-                    }
-
-                    currentChInfos.Add(GetChInfo(text[index]));
-                    index++;
-                }
-
-                if (lastIndex <= index)
-                {
-                    int cutLength = text.Length - lastIndex;
-                    if (cutLength > 0)
-                        currentRawLineText.Append(text.Substring(lastIndex, cutLength));
-                }
-
-                if (currentChInfos.Count != 0)
-                    lines.Add(GetLineInfo(currentChInfos, currentLineAlignment));
-            }
-
-            Cache.Add(cacheKey, new List<LineInfo>(lines).AsReadOnly());
-
-            return new List<LineInfo>(lines).AsReadOnly();
+            LineInfo[] parsed = ParseTextInternal(text, size, alignment);
+            return new List<LineInfo>(parsed);
         }
 
         public void ClearStatus()
@@ -155,110 +88,266 @@
             currentLineAlignment = HintAlignment.Center;
             hintAlignmentStack.Clear();
 
-            pos = 0;
+            pos = 0f;
             lineHeight = float.MinValue;
             hasLineHeight = false;
+            currentLineWidth = 0f;
+            currentLineMaxHeight = float.MinValue;
+            currentLineCharCount = 0;
 
-            vOffset = 0;
+            vOffset = 0f;
             style = TextStyle.Normal;
             fontSizeStack.Clear();
             caseStyleStack.Clear();
             scriptStyles.Clear();
+
+            currentFontSize = DefaultFontSize;
+            currentCaseStyle = CaseStyle.Smallcaps;
+            superscriptCount = 0;
+            subscriptCount = 0;
         }
 
-        private static bool TryParseLineHeight(string tag, out float height)
+        internal IReadOnlyList<LineInfo> ParseTextReadOnly(string? text, int size = 20, HintAlignment alignment = HintAlignment.Center)
         {
-            Match lineHeightMatch = Regex.Match(tag, RegexPatterns.LineHeightTagRegexPattern, RegexOptions.IgnoreCase | RegexOptions.Compiled);
+            if (text is null)
+                return Array.Empty<LineInfo>();
 
-            if (lineHeightMatch.Success)
+            return ParseTextInternal(text, size, alignment);
+        }
+
+        internal LineMetric[] ParseMetricsReadOnly(string? text, int size = 20)
+        {
+            if (text is null || text.Length == 0)
+                return Array.Empty<LineMetric>();
+
+            return ParseMetricsInternal(text, size);
+        }
+
+        private static bool TryParseSizeValue(string text, int start, int length, out float size)
+        {
+            if (length <= 0)
             {
-                float value = float.Parse(lineHeightMatch.Groups[1].Value);
-                string unit = lineHeightMatch.Groups[2].Value;
+                size = -1f;
+                return false;
+            }
 
-                height = unit.ToLower() switch
+            int end = start + length;
+            int digitEnd = start;
+            long val = 0;
+            while (digitEnd < end)
+            {
+                char c = text[digitEnd];
+                if (c < '0' || c > '9')
+                    break;
+                val = (val * 10) + (c - '0');
+                if (val > int.MaxValue)
                 {
-                    "px" => value,
-                    "%" => DefaultFontSize * value / 100f,
-                    "em" => DefaultFontSize * value,
-                    _ => value
-                };
+                    size = -1f;
+                    return false;
+                }
 
+                digitEnd++;
+            }
+
+            if (digitEnd == start)
+            {
+                size = -1f;
+                return false;
+            }
+
+            int unitLen = end - digitEnd;
+            if (unitLen == 0)
+            {
+                size = (int)val;
                 return true;
             }
 
-            height = -1;
+            if (unitLen == 1 && text[digitEnd] == '%')
+            {
+                size = DefaultFontSize * (int)val / 100f;
+                return true;
+            }
+
+            if (unitLen == 2 && ToAsciiLower(text[digitEnd]) == 'p' && ToAsciiLower(text[digitEnd + 1]) == 'x')
+            {
+                size = (int)val;
+                return true;
+            }
+
+            size = -1f;
             return false;
         }
 
-        private static bool TryParseSize(string tag, out float size)
+        private static bool TryParseLineHeightValue(string text, int start, int length, out float height)
         {
-            Match sizeMatch = Regex.Match(tag, RegexPatterns.SizeTagRegexPattern, RegexOptions.IgnoreCase | RegexOptions.Compiled);
-
-            if (sizeMatch.Success)
+            if (length <= 0)
             {
-                int value = int.Parse(sizeMatch.Groups[1].Value);
-                string unit = sizeMatch.Groups[2].Value;
+                height = -1f;
+                return false;
+            }
 
-                size = unit.ToLower() switch
+            int end = start + length;
+            int posIdx = start;
+            double intPart = 0;
+            double fracPart = 0;
+            double fracScale = 1.0;
+            bool seenDot = false;
+            bool seenDigit = false;
+
+            while (posIdx < end)
+            {
+                char c = text[posIdx];
+                if (c >= '0' && c <= '9')
                 {
-                    "px" => value,
-                    "%" => DefaultFontSize * value / 100f,
-                    _ => value,
-                };
+                    seenDigit = true;
+                    if (!seenDot)
+                    {
+                        intPart = (intPart * 10.0) + (c - '0');
+                    }
+                    else
+                    {
+                        fracScale *= 0.1;
+                        fracPart += (c - '0') * fracScale;
+                    }
 
+                    posIdx++;
+                }
+                else if (c == '.' && !seenDot)
+                {
+                    seenDot = true;
+                    posIdx++;
+                }
+                else
+                {
+                    break;
+                }
+            }
+
+            if (!seenDigit)
+            {
+                height = -1f;
+                return false;
+            }
+
+            float value = (float)(intPart + fracPart);
+            int unitLen = end - posIdx;
+
+            if (unitLen == 0)
+            {
+                height = value;
                 return true;
             }
 
-            size = -1;
-            return false;
-        }
-
-        private static bool TryParsePos(string tag, out float pos)
-        {
-            Match posMatch = Regex.Match(tag, RegexPatterns.PosTagRegexPattern, RegexOptions.IgnoreCase | RegexOptions.Compiled);
-
-            if (posMatch.Success)
+            if (unitLen == 1 && text[posIdx] == '%')
             {
-                int value = int.Parse(posMatch.Groups[1].Value);
-
-                // string unit = posMatch.Groups[2].Value;
-                // TODO: add unit support
-                pos = value;
-
+                height = DefaultFontSize * value / 100f;
                 return true;
             }
 
-            pos = -1;
+            if (unitLen == 2)
+            {
+                char u0 = ToAsciiLower(text[posIdx]);
+                char u1 = ToAsciiLower(text[posIdx + 1]);
+                if (u0 == 'p' && u1 == 'x')
+                {
+                    height = value;
+                    return true;
+                }
+
+                if (u0 == 'e' && u1 == 'm')
+                {
+                    height = DefaultFontSize * value;
+                    return true;
+                }
+            }
+
+            height = -1f;
             return false;
         }
 
-        private static bool TryParseVOffset(string tag, out float vOffset)
+        private static bool TryParseSignedInt(string text, int start, int length, out int value)
         {
-            Match vOffsetMatch = Regex.Match(tag, RegexPatterns.VOffsetTagRegexPattern, RegexOptions.IgnoreCase | RegexOptions.Compiled);
-
-            if (vOffsetMatch.Success)
+            if (length <= 0)
             {
-                int value = int.Parse(vOffsetMatch.Groups[1].Value);
+                value = -1;
+                return false;
+            }
 
-                // string unit = vOffsetMatch.Groups[2].Value;
-                // TODO: add unit support
-                vOffset = value;
+            int end = start + length;
+            int i = start;
+            bool negative = false;
+            if (text[i] == '-')
+            {
+                negative = true;
+                i++;
+            }
+            else if (text[i] == '+')
+            {
+                i++;
+            }
 
+            if (i >= end)
+            {
+                value = -1;
+                return false;
+            }
+
+            long acc = 0;
+            bool hasDigit = false;
+            while (i < end)
+            {
+                char c = text[i];
+                if (c < '0' || c > '9')
+                {
+                    value = -1;
+                    return false;
+                }
+
+                hasDigit = true;
+                acc = (acc * 10) + (c - '0');
+                if (acc > int.MaxValue + 1L)
+                {
+                    value = -1;
+                    return false;
+                }
+
+                i++;
+            }
+
+            if (!hasDigit)
+            {
+                value = -1;
+                return false;
+            }
+
+            long signed = negative ? -acc : acc;
+            if (signed < int.MinValue || signed > int.MaxValue)
+            {
+                value = -1;
+                return false;
+            }
+
+            value = (int)signed;
+            return true;
+        }
+
+        private static bool TryParseAlignValue(string text, int start, int length, out HintAlignment align)
+        {
+            if (length == 4 && EqualsAsciiLower(text, start, "left"))
+            {
+                align = HintAlignment.Left;
                 return true;
             }
 
-            vOffset = -1;
-            return false;
-        }
-
-        private static bool TryParseAlign(string tag, out HintAlignment align)
-        {
-            Match match = Regex.Match(tag, RegexPatterns.AlignTagRegexPattern, RegexOptions.IgnoreCase | RegexOptions.Compiled);
-
-            if (match.Success && Enum.TryParse(match.Groups[1].Value, true, out HintAlignment alignment))
+            if (length == 5 && EqualsAsciiLower(text, start, "right"))
             {
-                align = alignment;
+                align = HintAlignment.Right;
+                return true;
+            }
 
+            if (length == 6 && EqualsAsciiLower(text, start, "center"))
+            {
+                align = HintAlignment.Center;
                 return true;
             }
 
@@ -266,30 +355,240 @@
             return false;
         }
 
-        private LineInfo GetLineInfo(List<CharacterInfo> chs, HintAlignment align)
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static char ToAsciiLower(char c) => (c >= 'A' && c <= 'Z') ? (char)(c | 0x20) : c;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static bool EqualsAsciiLower(string s, int start, string lowerLiteral)
         {
-            string rawText = currentRawLineText.ToString();
-            currentRawLineText.Clear();
+            for (int i = 0; i < lowerLiteral.Length; i++)
+            {
+                if (ToAsciiLower(s[start + i]) != lowerLiteral[i])
+                    return false;
+            }
 
-            LineInfo line = new(
-                chs.AsReadOnly(),
-                align,
-                lineHeight,
-                hasLineHeight,
-                pos,
-                rawText
-                );
-
-            return line;
+            return true;
         }
 
-        private CharacterInfo GetChInfo(char ch)
+        private static LineMetric[] ParsePlainSingleLineMetrics(string text, int size)
         {
-            // Get size
-            float currentFontSize = fontSizeStack.Count > 0 ? (int)fontSizeStack.Peek() : DefaultFontSize;
+            int len = text.Length;
+            if (len == 0)
+                return Array.Empty<LineMetric>();
+
+            IFontTool fontTool = FontTool.Instance;
+            float totalWidth = 0f;
+            float maxHeight = float.MinValue;
+            float baseFontSize = size;
+            float smallCapsSize = baseFontSize * 0.8f;
+
+            for (int i = 0; i < len; i++)
+            {
+                char ch = text[i];
+                float charFontSize;
+                if (char.IsLetter(ch))
+                {
+                    charFontSize = smallCapsSize;
+                    ch = char.ToUpper(ch);
+                }
+                else
+                {
+                    charFontSize = baseFontSize;
+                }
+
+                totalWidth += fontTool.GetCharWidth(ch, charFontSize, TextStyle.Normal);
+                if (charFontSize > maxHeight)
+                    maxHeight = charFontSize;
+            }
+
+            return [new LineMetric(text, totalWidth, maxHeight)];
+        }
+
+        private LineInfo[] ParseTextInternal(string text, int size, HintAlignment alignment)
+        {
+            RichTextCacheKey cacheKey = new(text, size, alignment);
+
+            // Lock-free cache lookup (zero locks, zero allocations on hit)
+            if (LineInfoCache.TryGet(cacheKey, out LineInfo[] cachedResult))
+            {
+                return cachedResult;
+            }
+
+            // Replace linebreak only if present
+            string processed = text;
+            if (processed.IndexOf("<br>", StringComparison.Ordinal) >= 0)
+                processed = processed.Replace("<br>", "\n");
+            if (processed.IndexOf("\\n", StringComparison.Ordinal) >= 0)
+                processed = processed.Replace("\\n", "\n");
+
+            LineInfo[] result;
+
+            lock (parserLock)
+            {
+                ClearStatus();
+                linesScratch.Clear();
+                charsScratch.Clear();
+
+                if (alignment != HintAlignment.Center)
+                    hintAlignmentStack.Push(alignment);
+
+                fontSizeStack.Push(size);
+                currentFontSize = size;
+                caseStyleStack.Add(CaseStyle.Smallcaps);
+                currentCaseStyle = CaseStyle.Smallcaps;
+
+                int lineStart = 0;
+                int textLen = processed.Length;
+
+                while (index < textLen)
+                {
+                    // Check if the character is the start of a tag
+                    if (processed[index] == '<' && CheckTag(processed))
+                    {
+                        continue;
+                    }
+
+                    // Try change line
+                    char ch = processed[index];
+                    if (ch == '\n')
+                    {
+                        AppendCharacter('\n');
+
+                        int lineEnd = index + 1;
+                        string rawLine = (lineStart == 0 && lineEnd == textLen)
+                            ? processed
+                            : processed.Substring(lineStart, lineEnd - lineStart);
+
+                        // Create new line info
+                        linesScratch.Add(BuildLineInfo(currentLineAlignment, rawLine));
+                        charsScratch.Clear();
+
+                        // Set default alignment for next line
+                        currentLineAlignment = hintAlignmentStack.Count > 0 ? hintAlignmentStack.Peek() : HintAlignment.Center;
+
+                        // Clear line status
+                        ClearLineStatus();
+
+                        index++;
+                        lineStart = index;
+                        continue;
+                    }
+
+                    AppendCharacter(ch);
+                    index++;
+                }
+
+                if (charsScratch.Count != 0)
+                {
+                    string rawLine = lineStart == 0
+                        ? processed
+                        : processed.Substring(lineStart, textLen - lineStart);
+
+                    linesScratch.Add(BuildLineInfo(currentLineAlignment, rawLine));
+                    charsScratch.Clear();
+                }
+
+                result = linesScratch.Count == 0 ? Array.Empty<LineInfo>() : linesScratch.ToArray();
+                linesScratch.Clear();
+            }
+
+            LineInfoCache.Add(cacheKey, result);
+            return result;
+        }
+
+        private LineMetric[] ParseMetricsInternal(string text, int size)
+        {
+            MetricCacheKey cacheKey = new(text, size);
+
+            // Lock-free cache lookup (zero locks, zero allocations on hit)
+            if (MetricCache.TryGet(cacheKey, out LineMetric[] cachedResult))
+            {
+                return cachedResult;
+            }
+
+            // Lock-free fast path for plain single-line text (no tags, no newlines, no escaped \n)
+            if (text.IndexOf('<') < 0 && text.IndexOf('\n') < 0 && text.IndexOf('\\') < 0)
+            {
+                LineMetric[] plainResult = ParsePlainSingleLineMetrics(text, size);
+                MetricCache.Add(cacheKey, plainResult);
+                return plainResult;
+            }
+
+            // Replace linebreak only if present
+            string processed = text;
+            if (processed.IndexOf("<br>", StringComparison.Ordinal) >= 0)
+                processed = processed.Replace("<br>", "\n");
+            if (processed.IndexOf("\\n", StringComparison.Ordinal) >= 0)
+                processed = processed.Replace("\\n", "\n");
+
+            LineMetric[] result;
+
+            lock (parserLock)
+            {
+                ClearStatus();
+                metricsScratch.Clear();
+
+                fontSizeStack.Push(size);
+                currentFontSize = size;
+                caseStyleStack.Add(CaseStyle.Smallcaps);
+                currentCaseStyle = CaseStyle.Smallcaps;
+
+                int lineStart = 0;
+                int textLen = processed.Length;
+
+                while (index < textLen)
+                {
+                    if (processed[index] == '<' && CheckTag(processed))
+                    {
+                        continue;
+                    }
+
+                    char ch = processed[index];
+                    if (ch == '\n')
+                    {
+                        AppendCharacterMetricOnly('\n');
+
+                        int lineEnd = index + 1;
+                        string rawLine = (lineStart == 0 && lineEnd == textLen)
+                            ? processed
+                            : processed.Substring(lineStart, lineEnd - lineStart);
+
+                        metricsScratch.Add(BuildLineMetric(rawLine));
+                        ClearLineStatus();
+
+                        index++;
+                        lineStart = index;
+                        continue;
+                    }
+
+                    AppendCharacterMetricOnly(ch);
+                    index++;
+                }
+
+                if (currentLineCharCount != 0)
+                {
+                    string rawLine = lineStart == 0
+                        ? processed
+                        : processed.Substring(lineStart, textLen - lineStart);
+
+                    metricsScratch.Add(BuildLineMetric(rawLine));
+                }
+
+                result = metricsScratch.Count == 0 ? Array.Empty<LineMetric>() : metricsScratch.ToArray();
+                metricsScratch.Clear();
+            }
+
+            MetricCache.Add(cacheKey, result);
+            return result;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void AppendCharacter(char ch)
+        {
+            float charFontSize = currentFontSize;
 
             // Case style
-            switch (caseStyleStack.LastOrDefault())
+            switch (currentCaseStyle)
             {
                 case CaseStyle.Lowercase:
                     ch = char.ToLower(ch);
@@ -302,7 +601,7 @@
                 default: // Default to smallcap
                     if (char.IsLetter(ch))
                     {
-                        currentFontSize *= 0.8f;
+                        charFontSize *= 0.8f;
                         ch = char.ToUpper(ch);
                     }
 
@@ -310,228 +609,490 @@
             }
 
             // Get height with v-offset
-            float chHeight = currentFontSize + vOffset;
+            float chHeight = charFontSize + vOffset;
 
-            // Get character size
-            float chWidth = FontTool.Instance.GetCharWidth(ch, currentFontSize, style);
+            // Get character width
+            float chWidth = FontTool.Instance.GetCharWidth(ch, charFontSize, style);
 
             // Script style
-            if (scriptStyles.Contains(ScriptStyle.Superscript))
+            if (superscriptCount > 0)
             {
-                chWidth *= (float)Math.Pow(0.5, scriptStyles.Count(x => x == ScriptStyle.Superscript));
+                chWidth *= superscriptCount < ScriptScaleTable.Length
+                    ? ScriptScaleTable[superscriptCount]
+                    : (float)Math.Pow(0.5, superscriptCount);
             }
 
-            if (scriptStyles.Contains(ScriptStyle.Subscript))
+            if (subscriptCount > 0)
             {
-                chWidth *= (float)Math.Pow(0.5, scriptStyles.Count(x => x == ScriptStyle.Subscript));
+                chWidth *= subscriptCount < ScriptScaleTable.Length
+                    ? ScriptScaleTable[subscriptCount]
+                    : (float)Math.Pow(0.5, subscriptCount);
             }
 
-            CharacterInfo chInfo = new(
-                ch,
-                currentFontSize,
-                chWidth,
-                chHeight,
-                vOffset);
+            currentLineWidth += chWidth;
+            if (chHeight > currentLineMaxHeight)
+                currentLineMaxHeight = chHeight;
 
-            return chInfo;
+            currentLineCharCount++;
+            charsScratch.Add(new CharacterInfo(ch, charFontSize, chWidth, chHeight, vOffset));
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void AppendCharacterMetricOnly(char ch)
+        {
+            float charFontSize = currentFontSize;
+
+            switch (currentCaseStyle)
+            {
+                case CaseStyle.Lowercase:
+                    ch = char.ToLower(ch);
+                    break;
+                case CaseStyle.Uppercase:
+                case CaseStyle.Allcaps:
+                    ch = char.ToUpper(ch);
+                    break;
+                case CaseStyle.Smallcaps:
+                default:
+                    if (char.IsLetter(ch))
+                    {
+                        charFontSize *= 0.8f;
+                        ch = char.ToUpper(ch);
+                    }
+
+                    break;
+            }
+
+            float chHeight = charFontSize + vOffset;
+            float chWidth = FontTool.Instance.GetCharWidth(ch, charFontSize, style);
+
+            if (superscriptCount > 0)
+            {
+                chWidth *= superscriptCount < ScriptScaleTable.Length
+                    ? ScriptScaleTable[superscriptCount]
+                    : (float)Math.Pow(0.5, superscriptCount);
+            }
+
+            if (subscriptCount > 0)
+            {
+                chWidth *= subscriptCount < ScriptScaleTable.Length
+                    ? ScriptScaleTable[subscriptCount]
+                    : (float)Math.Pow(0.5, subscriptCount);
+            }
+
+            currentLineWidth += chWidth;
+            if (chHeight > currentLineMaxHeight)
+                currentLineMaxHeight = chHeight;
+
+            currentLineCharCount++;
+        }
+
+        private LineInfo BuildLineInfo(HintAlignment align, string rawText)
+        {
+            int count = charsScratch.Count;
+            CharacterInfo[] chArray = count == 0 ? Array.Empty<CharacterInfo>() : charsScratch.ToArray();
+            float computedHeight = count == 0 ? 0f : (hasLineHeight ? lineHeight : currentLineMaxHeight);
+            float computedWidth = count == 0 ? 0f : currentLineWidth;
+
+            return new LineInfo(
+                chArray,
+                align,
+                lineHeight,
+                hasLineHeight,
+                pos,
+                rawText,
+                computedWidth,
+                computedHeight);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private LineMetric BuildLineMetric(string rawText)
+        {
+            float computedHeight = currentLineCharCount == 0 ? 0f : (hasLineHeight ? lineHeight : currentLineMaxHeight);
+            float computedWidth = currentLineCharCount == 0 ? 0f : currentLineWidth;
+            return new LineMetric(rawText, computedWidth, computedHeight);
         }
 
         private void ClearLineStatus() // Clear status that applies to current line
         {
-            pos = 0;
+            pos = 0f;
             lineHeight = float.MinValue;
             hasLineHeight = false;
+            currentLineWidth = 0f;
+            currentLineMaxHeight = float.MinValue;
+            currentLineCharCount = 0;
         }
 
         private bool CheckTag(string text)
         {
-            string tag = string.Empty;
-            bool isTag = false;
+            int tagStart = index;
+            int tagEndIndex = text.IndexOf('>', tagStart + 1);
 
-            // Try cut tag
-            if (text[index] == '<')
-            {
-                int tagEndIndex = text.IndexOf('>', index);
+            if (tagEndIndex == -1)
+                return false;
 
-                if (tagEndIndex != -1)
-                {
-                    tag = text.Substring(index, tagEndIndex - index + 1);
-                    isTag = Tags.IsTag(tag);
+            int tagLength = tagEndIndex - tagStart + 1;
+            if (!Tags.IsTag(text, tagStart, tagLength))
+                return false;
 
-                    if (isTag)
-                        index = tagEndIndex + 1; // Move cursor to the end of the tag
-                }
-            }
-
-            // Try handle tag
-            if (tag != string.Empty && isTag)
-                TryHandleTag(tag);
-
-            // Return whether the text is the start of the tag
-            return tag != string.Empty && isTag;
+            index = tagEndIndex + 1; // Move cursor to the end of the tag
+            TryHandleTag(text, tagStart, tagLength);
+            return true;
         }
 
-        private bool TryHandleTag(string tag)
+        private bool TryHandleTag(string text, int start, int length)
         {
-            if (string.IsNullOrEmpty(tag))
+            if (length < 3)
                 return false;
-
-            tag = tag.ToLower();
 
             // Handle end tag
-            if (tag.StartsWith("</"))
+            if (text[start + 1] == '/')
             {
-                int i;
+                int nameStart = start + 2;
+                int nameLen = length - 3;
 
-                switch (tag)
+                switch (nameLen)
                 {
-                    case "</b>":
-                        style &= ~TextStyle.Bold;
-                        return true;
-                    case "</i>":
-                        style &= ~TextStyle.Italic;
-                        return true;
-                    case "</size>":
-                        if (fontSizeStack.Count > 0)
-                            fontSizeStack.Pop();
-                        return true;
-                    case "</voffset>":
-                        this.vOffset = 0;
-                        return true;
-                    case "</align>":
-                        if (hintAlignmentStack.Count > 0)
-                            hintAlignmentStack.Pop();
-                        return true;
-                    case "</lowercase>":
-                        i = caseStyleStack.LastIndexOf(CaseStyle.Lowercase);
-                        if (i != -1)
-                            caseStyleStack.RemoveAt(i);
-                        return true;
-                    case "</uppercase>":
-                        i = caseStyleStack.LastIndexOf(CaseStyle.Uppercase);
-                        if (i != -1)
-                            caseStyleStack.RemoveAt(i);
-                        return true;
-                    case "</allcaps>":
-                        i = caseStyleStack.LastIndexOf(CaseStyle.Allcaps);
-                        if (i != -1)
-                            caseStyleStack.RemoveAt(i);
-                        return true;
-                    case "</smallcaps>":
-                        i = caseStyleStack.LastIndexOf(CaseStyle.Smallcaps);
-                        if (i != -1)
-                            caseStyleStack.RemoveAt(i);
-                        return true;
-                    case "</sup>":
-                        i = scriptStyles.LastIndexOf(ScriptStyle.Superscript);
-                        if (i != -1)
-                            scriptStyles.RemoveAt(i);
-                        return true;
-                    case "</sub>":
-                        i = scriptStyles.LastIndexOf(ScriptStyle.Subscript);
-                        if (i != -1)
-                            scriptStyles.RemoveAt(i);
-                        return true;
-                }
+                    case 1:
+                        char c = ToAsciiLower(text[nameStart]);
+                        if (c == 'b')
+                        {
+                            style &= ~TextStyle.Bold;
+                            return true;
+                        }
 
-                return false;
+                        if (c == 'i')
+                        {
+                            style &= ~TextStyle.Italic;
+                            return true;
+                        }
+
+                        return false;
+
+                    case 3:
+                        if (EqualsAsciiLower(text, nameStart, "sup"))
+                        {
+                            int idx = scriptStyles.LastIndexOf(ScriptStyle.Superscript);
+                            if (idx != -1)
+                            {
+                                scriptStyles.RemoveAt(idx);
+                                superscriptCount--;
+                            }
+
+                            return true;
+                        }
+
+                        if (EqualsAsciiLower(text, nameStart, "sub"))
+                        {
+                            int idx = scriptStyles.LastIndexOf(ScriptStyle.Subscript);
+                            if (idx != -1)
+                            {
+                                scriptStyles.RemoveAt(idx);
+                                subscriptCount--;
+                            }
+
+                            return true;
+                        }
+
+                        return false;
+
+                    case 4:
+                        if (EqualsAsciiLower(text, nameStart, "size"))
+                        {
+                            if (fontSizeStack.Count > 0)
+                                fontSizeStack.Pop();
+                            currentFontSize = fontSizeStack.Count > 0 ? (int)fontSizeStack.Peek() : DefaultFontSize;
+                            return true;
+                        }
+
+                        return false;
+
+                    case 5:
+                        if (EqualsAsciiLower(text, nameStart, "align"))
+                        {
+                            if (hintAlignmentStack.Count > 0)
+                                hintAlignmentStack.Pop();
+                            return true;
+                        }
+
+                        return false;
+
+                    case 7:
+                        if (EqualsAsciiLower(text, nameStart, "voffset"))
+                        {
+                            vOffset = 0f;
+                            return true;
+                        }
+
+                        if (EqualsAsciiLower(text, nameStart, "allcaps"))
+                        {
+                            RemoveCaseStyle(CaseStyle.Allcaps);
+                            return true;
+                        }
+
+                        return false;
+
+                    case 9:
+                        if (EqualsAsciiLower(text, nameStart, "lowercase"))
+                        {
+                            RemoveCaseStyle(CaseStyle.Lowercase);
+                            return true;
+                        }
+
+                        if (EqualsAsciiLower(text, nameStart, "uppercase"))
+                        {
+                            RemoveCaseStyle(CaseStyle.Uppercase);
+                            return true;
+                        }
+
+                        if (EqualsAsciiLower(text, nameStart, "smallcaps"))
+                        {
+                            RemoveCaseStyle(CaseStyle.Smallcaps);
+                            return true;
+                        }
+
+                        return false;
+
+                    default:
+                        return false;
+                }
             }
 
             // Handle start tag
-            if (tag.StartsWith("<size") && TryParseSize(tag, out float size))
+            int contentStart = start + 1;
+            int contentEnd = start + length - 1; // index of '>'
+            int eqIndex = -1;
+            for (int i = contentStart; i < contentEnd; i++)
             {
-                fontSizeStack.Push(size);
-
-                return true;
+                if (text[i] == '=')
+                {
+                    eqIndex = i;
+                    break;
+                }
             }
 
-            if (tag.StartsWith("<line-height") && TryParseLineHeight(tag, out float height))
+            if (eqIndex == -1)
             {
-                hasLineHeight = true;
-                lineHeight = height;
+                // Parameterless start tags
+                int nameLen = contentEnd - contentStart;
+                switch (nameLen)
+                {
+                    case 1:
+                        char c = ToAsciiLower(text[contentStart]);
+                        if (c == 'b')
+                        {
+                            style |= TextStyle.Bold;
+                            return true;
+                        }
 
-                return true;
+                        if (c == 'i')
+                        {
+                            style |= TextStyle.Italic;
+                            return true;
+                        }
+
+                        return false;
+
+                    case 3:
+                        if (EqualsAsciiLower(text, contentStart, "sup"))
+                        {
+                            scriptStyles.Add(ScriptStyle.Superscript);
+                            superscriptCount++;
+                            return true;
+                        }
+
+                        if (EqualsAsciiLower(text, contentStart, "sub"))
+                        {
+                            scriptStyles.Add(ScriptStyle.Subscript);
+                            subscriptCount++;
+                            return true;
+                        }
+
+                        return false;
+
+                    case 7:
+                        if (EqualsAsciiLower(text, contentStart, "allcaps"))
+                        {
+                            PushCaseStyle(CaseStyle.Allcaps);
+                            return true;
+                        }
+
+                        return false;
+
+                    case 9:
+                        if (EqualsAsciiLower(text, contentStart, "lowercase"))
+                        {
+                            PushCaseStyle(CaseStyle.Lowercase);
+                            return true;
+                        }
+
+                        if (EqualsAsciiLower(text, contentStart, "uppercase"))
+                        {
+                            PushCaseStyle(CaseStyle.Uppercase);
+                            return true;
+                        }
+
+                        if (EqualsAsciiLower(text, contentStart, "smallcaps"))
+                        {
+                            PushCaseStyle(CaseStyle.Smallcaps);
+                            return true;
+                        }
+
+                        return false;
+
+                    default:
+                        return false;
+                }
+            }
+            else
+            {
+                // Parameterized start tags: <name=value>
+                int nameLen = eqIndex - contentStart;
+                int valStart = eqIndex + 1;
+                int valLen = contentEnd - valStart;
+
+                switch (nameLen)
+                {
+                    case 3:
+                        if (EqualsAsciiLower(text, contentStart, "pos") && TryParseSignedInt(text, valStart, valLen, out int posVal))
+                        {
+                            pos = posVal;
+                            return true;
+                        }
+
+                        return false;
+
+                    case 4:
+                        if (EqualsAsciiLower(text, contentStart, "size") && TryParseSizeValue(text, valStart, valLen, out float parsedSize))
+                        {
+                            fontSizeStack.Push(parsedSize);
+                            currentFontSize = (int)parsedSize;
+                            return true;
+                        }
+
+                        return false;
+
+                    case 5:
+                        if (EqualsAsciiLower(text, contentStart, "align") && TryParseAlignValue(text, valStart, valLen, out HintAlignment parsedAlign))
+                        {
+                            hintAlignmentStack.Push(parsedAlign);
+                            currentLineAlignment = parsedAlign;
+                            return true;
+                        }
+
+                        return false;
+
+                    case 7:
+                        if (EqualsAsciiLower(text, contentStart, "voffset") && TryParseSignedInt(text, valStart, valLen, out int vOffVal))
+                        {
+                            vOffset = vOffVal;
+                            return true;
+                        }
+
+                        return false;
+
+                    case 11:
+                        if (EqualsAsciiLower(text, contentStart, "line-height") && TryParseLineHeightValue(text, valStart, valLen, out float parsedHeight))
+                        {
+                            hasLineHeight = true;
+                            lineHeight = parsedHeight;
+                            return true;
+                        }
+
+                        return false;
+
+                    default:
+                        return false;
+                }
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void PushCaseStyle(CaseStyle cs)
+        {
+            caseStyleStack.Add(cs);
+            currentCaseStyle = cs;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void RemoveCaseStyle(CaseStyle cs)
+        {
+            int idx = caseStyleStack.LastIndexOf(cs);
+            if (idx != -1)
+            {
+                caseStyleStack.RemoveAt(idx);
+                currentCaseStyle = caseStyleStack.Count > 0 ? caseStyleStack[caseStyleStack.Count - 1] : default;
+            }
+        }
+
+        private readonly struct RichTextCacheKey : IEquatable<RichTextCacheKey>
+        {
+            private readonly string text;
+            private readonly int size;
+            private readonly HintAlignment alignment;
+            private readonly int hashCode;
+
+            public RichTextCacheKey(string text, int size, HintAlignment alignment)
+            {
+                this.text = text;
+                this.size = size;
+                this.alignment = alignment;
+                unchecked
+                {
+                    int h = text.GetHashCode();
+                    h = (h * 397) ^ size;
+                    h = (h * 397) ^ (int)alignment;
+                    hashCode = h;
+                }
             }
 
-            if (tag.StartsWith("<pos") && TryParsePos(tag, out float linesPos))
-            {
-                this.pos = linesPos;
+            public bool Equals(RichTextCacheKey other)
+                => size == other.size && alignment == other.alignment && string.Equals(text, other.text, StringComparison.Ordinal);
 
-                return true;
+            public override bool Equals(object? obj) => obj is RichTextCacheKey other && Equals(other);
+
+            public override int GetHashCode() => hashCode;
+        }
+
+        private readonly struct MetricCacheKey : IEquatable<MetricCacheKey>
+        {
+            private readonly string text;
+            private readonly int size;
+            private readonly int hashCode;
+
+            public MetricCacheKey(string text, int size)
+            {
+                this.text = text;
+                this.size = size;
+                unchecked
+                {
+                    hashCode = (text.GetHashCode() * 397) ^ size;
+                }
             }
 
-            if (tag.StartsWith("<voffset") && TryParseVOffset(tag, out float vertOffset))
-            {
-                this.vOffset = vertOffset;
+            public bool Equals(MetricCacheKey other)
+                => size == other.size && string.Equals(text, other.text, StringComparison.Ordinal);
 
-                return true;
-            }
+            public override bool Equals(object? obj) => obj is MetricCacheKey other && Equals(other);
 
-            if (tag.StartsWith("<align") && TryParseAlign(tag, out HintAlignment align))
-            {
-                hintAlignmentStack.Push(align);
-                currentLineAlignment = align;
+            public override int GetHashCode() => hashCode;
+        }
 
-                return true;
-            }
+        private sealed class RichTextCacheKeyComparer : IEqualityComparer<RichTextCacheKey>
+        {
+            public static readonly RichTextCacheKeyComparer Instance = new();
 
-            if (tag == "<b>")
-            {
-                style |= TextStyle.Bold;
+            public bool Equals(RichTextCacheKey x, RichTextCacheKey y) => x.Equals(y);
 
-                return true;
-            }
+            public int GetHashCode(RichTextCacheKey obj) => obj.GetHashCode();
+        }
 
-            if (tag == "<i>")
-            {
-                style |= TextStyle.Italic;
+        private sealed class MetricCacheKeyComparer : IEqualityComparer<MetricCacheKey>
+        {
+            public static readonly MetricCacheKeyComparer Instance = new();
 
-                return true;
-            }
+            public bool Equals(MetricCacheKey x, MetricCacheKey y) => x.Equals(y);
 
-            if (tag == "<lowercase>")
-            {
-                caseStyleStack.Add(CaseStyle.Lowercase);
-
-                return true;
-            }
-
-            if (tag == "<uppercase>")
-            {
-                caseStyleStack.Add(CaseStyle.Uppercase);
-
-                return true;
-            }
-
-            if (tag == "<allcaps>")
-            {
-                caseStyleStack.Add(CaseStyle.Allcaps);
-
-                return true;
-            }
-
-            if (tag == "<smallcaps>")
-            {
-                caseStyleStack.Add(CaseStyle.Smallcaps);
-
-                return true;
-            }
-
-            if (tag == "<sup>")
-            {
-                scriptStyles.Add(ScriptStyle.Superscript);
-
-                return true;
-            }
-
-            if (tag == "<sub>")
-            {
-                scriptStyles.Add(ScriptStyle.Subscript);
-
-                return true;
-            }
-
-            return false;
+            public int GetHashCode(MetricCacheKey obj) => obj.GetHashCode();
         }
     }
 }

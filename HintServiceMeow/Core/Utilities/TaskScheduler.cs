@@ -1,145 +1,282 @@
 ﻿namespace HintServiceMeow.Core.Utilities
 {
     using System;
+    using System.Runtime.CompilerServices;
     using System.Threading;
-    using System.Threading.Tasks;
     using HintServiceMeow.Core.Enum;
     using HintServiceMeow.Core.Utilities.Tools;
 
-    internal class TaskScheduler : Interface.ITaskScheduler, Interface.IDestructible
+    internal class TaskScheduler : Interface.ITaskScheduler, Interface.IDestructible, GlobalScheduleEngine.IVersionedScheduledEntry
     {
-        private readonly ReaderWriterLockSlim schedulerLock = new();
+        private static readonly Func<bool> EmptyTask = static () => true;
 
-        private readonly PeriodicRunner runner;
+        private readonly object stateLock = new();
+        private readonly long retryTicks;
 
-        private Func<bool> task;
-        private DateTime scheduledActionTime; // Indicate when the timer will begin trying invoking the action
-        private TimeSpan interval; // Minimum time between two actions
-        private DateTime startTimeStamp; // Used to calculate elapsed time since last action, = DateTime.MinValue if there's no last action.
-        private TimeSpan elapsed; // Time elapsed since last action, does not include the time when the scheduler is paused.
+        private Func<bool> task = EmptyTask;
+        private long scheduledDueTimestamp = long.MaxValue;
+        private long armedHeapDue = long.MaxValue;
+        private long invokeGeneration;
+        private long startGeneration;
+        private long scheduleSequence;
+
+        private TimeSpan interval = TimeSpan.Zero;
+        private long intervalTicks;
+        private long startTimestamp;
+        private long elapsedTicks;
+
         private bool paused;
+        private bool stopped;
+        private bool destructed;
+        private bool isExecuting;
+
+        // Seqlock timing snapshot for zero-lock reads of Elapsed / IsReadyForNextAction / CheckTickState
+        private int timingSeq;
+        private bool timingFrozen;
+        private long timingElapsed;
+        private long timingStart;
+        private long timingInterval;
+
+        // Owned exclusively by GlobalScheduleEngine under its heap lock
+        private int heapIndex = -1;
+        private long heapDueTimestamp;
 
         public TaskScheduler(int tickRate = 30)
         {
-            interval = TimeSpan.FromSeconds(0);
-            task = () => true; // Default empty action
-            startTimeStamp = DateTime.Now;
-
-            runner = PeriodicRunner.Start(PeriodicRunnerMethod, TimeSpan.FromSeconds(1.0 / tickRate));
+            int effectiveRate = tickRate > 0 ? tickRate : 30;
+            retryTicks = GlobalScheduleEngine.SecondsToStopwatchTicks(1.0 / effectiveRate);
+            startTimestamp = GlobalScheduleEngine.GetTimestamp();
+            timingStart = startTimestamp;
         }
 
         public bool InvokeUntilSuccess { get; set; }
 
-        public bool IsPaused => paused;
+        public bool IsPaused => Volatile.Read(ref paused);
 
         /// <summary>
         /// Gets the time elapsed since last action. Does not include the time when the scheduler is paused.
-        /// If there's no last action, it is DateTime.Now - DateTime.MinValue.
+        /// Uses a lock-free seqlock snapshot to eliminate contention on high-frequency readers.
         /// </summary>
-        public TimeSpan Elapsed
-        {
-            get
-            {
-                schedulerLock.EnterWriteLock();
-                try
-                {
-                    if (IsPaused)
-                        return elapsed; // Do not calculate elapsed time during paused period
-
-                    CalculateElapsedTime();
-                    return elapsed;
-                }
-                finally
-                {
-                    schedulerLock.ExitWriteLock();
-                }
-            }
-
-            private set
-            {
-                schedulerLock.EnterWriteLock();
-                try
-                {
-                    elapsed = value; // Set elapsed time
-                    startTimeStamp = DateTime.Now; // Reset time stamp
-                }
-                finally
-                {
-                    schedulerLock.ExitWriteLock();
-                }
-            }
-        }
+        public TimeSpan Elapsed => GlobalScheduleEngine.StopwatchTicksToTimeSpan(GetCurrentElapsedTicksLockFree(GlobalScheduleEngine.GetTimestamp(), out _));
 
         public TimeSpan MinInterval
         {
             get
             {
-                schedulerLock.EnterReadLock();
-                try
+                lock (stateLock)
                 {
                     return interval;
-                }
-                finally
-                {
-                    schedulerLock.ExitReadLock();
                 }
             }
 
             set
             {
-                schedulerLock.EnterWriteLock();
-                try
+                long nextFireTimestamp = long.MaxValue;
+                long expectedSeq = 0;
+                bool shouldSchedule = false;
+
+                lock (stateLock)
                 {
-                    if (value <= TimeSpan.Zero)
-                        interval = TimeSpan.Zero;
-                    else
-                        interval = value;
+                    interval = value <= TimeSpan.Zero ? TimeSpan.Zero : value;
+                    intervalTicks = GlobalScheduleEngine.TimeSpanToStopwatchTicks(interval);
+                    PublishTimingSnapshotLocked();
+
+                    if (!paused && !stopped && !destructed && !isExecuting && scheduledDueTimestamp != long.MaxValue)
+                    {
+                        nextFireTimestamp = ComputeNextFireTimestampLocked(GlobalScheduleEngine.GetTimestamp());
+                        if (nextFireTimestamp < armedHeapDue)
+                        {
+                            armedHeapDue = nextFireTimestamp;
+                            expectedSeq = IncrementScheduleSequenceLocked();
+                            shouldSchedule = true;
+                        }
+                    }
                 }
-                finally
+
+                if (shouldSchedule)
                 {
-                    schedulerLock.ExitWriteLock();
+                    GlobalScheduleEngine.Instance.ScheduleOrUpdateIfSequence(this, nextFireTimestamp, expectedSeq);
                 }
             }
         }
 
-        public bool IsReadyForNextAction => Elapsed >= interval;
+        public bool IsReadyForNextAction
+        {
+            get
+            {
+                long elapsed = GetCurrentElapsedTicksLockFree(GlobalScheduleEngine.GetTimestamp(), out long currentIntervalTicks);
+                return elapsed >= currentIntervalTicks;
+            }
+        }
+
+        int GlobalScheduleEngine.IScheduledEntry.HeapIndex
+        {
+            get => heapIndex;
+            set => heapIndex = value;
+        }
+
+        long GlobalScheduleEngine.IScheduledEntry.DueTimestamp
+        {
+            get => heapDueTimestamp;
+            set => heapDueTimestamp = value;
+        }
+
+        long GlobalScheduleEngine.IVersionedScheduledEntry.CurrentScheduleSequence => Volatile.Read(ref scheduleSequence);
 
         private DateTime ScheduledActionTime
         {
             get
             {
-                schedulerLock.EnterReadLock();
-                try
+                long dueTs;
+                lock (stateLock)
                 {
-                    return scheduledActionTime;
+                    dueTs = scheduledDueTimestamp;
                 }
-                finally
-                {
-                    schedulerLock.ExitReadLock();
-                }
-            }
 
-            set
-            {
-                schedulerLock.EnterWriteLock();
-                try
-                {
-                    scheduledActionTime = value;
-                }
-                finally
-                {
-                    schedulerLock.ExitWriteLock();
-                }
+                if (dueTs == long.MaxValue)
+                    return DateTime.MaxValue;
+
+                long deltaTicks = dueTs - GlobalScheduleEngine.GetTimestamp();
+                return DateTime.Now.Add(GlobalScheduleEngine.SignedStopwatchTicksToTimeSpan(deltaTicks));
             }
         }
 
-        /// <summary>
-        /// Not thread safe.
-        /// </summary>
         void Interface.IDestructible.Destruct()
         {
-            runner.Dispose();
-            schedulerLock.Dispose();
+            lock (stateLock)
+            {
+                if (destructed)
+                    return;
+
+                destructed = true;
+                scheduledDueTimestamp = long.MaxValue;
+                armedHeapDue = long.MaxValue;
+                task = EmptyTask;
+                startGeneration++;
+                IncrementScheduleSequenceLocked();
+            }
+
+            GlobalScheduleEngine.Instance.Remove(this);
+        }
+
+        void GlobalScheduleEngine.IScheduledEntry.ExecuteScheduled()
+        {
+            Func<bool>? actionToRun = null;
+            long generationSnapshot = 0;
+            long startGenSnapshot = 0;
+            long rescheduleTimestamp = long.MaxValue;
+            long rescheduleSeq = 0;
+
+            lock (stateLock)
+            {
+                // Entry was just popped from GlobalScheduleEngine heap
+                armedHeapDue = long.MaxValue;
+
+                if (destructed || paused || stopped || scheduledDueTimestamp == long.MaxValue || isExecuting)
+                    return;
+
+                long now = GlobalScheduleEngine.GetTimestamp();
+                long earliestAllowed = ComputeNextFireTimestampLocked(now);
+                if (now < earliestAllowed)
+                {
+                    armedHeapDue = earliestAllowed;
+                    rescheduleTimestamp = earliestAllowed;
+                    rescheduleSeq = IncrementScheduleSequenceLocked();
+                }
+                else
+                {
+                    isExecuting = true;
+                    actionToRun = task;
+                    generationSnapshot = invokeGeneration;
+                    startGenSnapshot = startGeneration;
+                }
+            }
+
+            if (rescheduleTimestamp != long.MaxValue)
+            {
+                GlobalScheduleEngine.Instance.ScheduleOrUpdateIfSequence(this, rescheduleTimestamp, rescheduleSeq);
+                return;
+            }
+
+            if (actionToRun is null)
+                return;
+
+            bool succeeded = false;
+            try
+            {
+                succeeded = actionToRun.Invoke();
+            }
+            catch (Exception ex)
+            {
+                Logger.Instance.Error(ex);
+                succeeded = false;
+            }
+
+            bool shouldReSchedule = false;
+            long nextDue = long.MaxValue;
+            long nextSeq = 0;
+
+            lock (stateLock)
+            {
+                isExecuting = false;
+
+                if (destructed || stopped)
+                    return;
+
+                long now = GlobalScheduleEngine.GetTimestamp();
+
+                if (startGeneration != startGenSnapshot)
+                {
+                    if (!paused && scheduledDueTimestamp != long.MaxValue)
+                    {
+                        nextDue = ComputeNextFireTimestampLocked(now);
+                        if (nextDue < armedHeapDue)
+                        {
+                            armedHeapDue = nextDue;
+                            nextSeq = IncrementScheduleSequenceLocked();
+                            shouldReSchedule = true;
+                        }
+                    }
+                }
+                else if (succeeded || !InvokeUntilSuccess)
+                {
+                    elapsedTicks = 0;
+                    startTimestamp = now;
+                    PublishTimingSnapshotLocked();
+
+                    // Only clear scheduled time if no newer Invoke() arrived while the action ran
+                    if (invokeGeneration == generationSnapshot)
+                    {
+                        scheduledDueTimestamp = long.MaxValue;
+                    }
+                    else if (!paused && scheduledDueTimestamp != long.MaxValue)
+                    {
+                        nextDue = ComputeNextFireTimestampLocked(now);
+                        if (nextDue < armedHeapDue)
+                        {
+                            armedHeapDue = nextDue;
+                            nextSeq = IncrementScheduleSequenceLocked();
+                            shouldReSchedule = true;
+                        }
+                    }
+                }
+                else if (!paused && scheduledDueTimestamp != long.MaxValue)
+                {
+                    // Retry after one tick interval when InvokeUntilSuccess is true and task returned false
+                    nextDue = now + retryTicks;
+                    if (nextDue < armedHeapDue)
+                    {
+                        armedHeapDue = nextDue;
+                        nextSeq = IncrementScheduleSequenceLocked();
+                        shouldReSchedule = true;
+                    }
+                }
+            }
+
+            if (shouldReSchedule)
+            {
+                GlobalScheduleEngine.Instance.ScheduleOrUpdateIfSequence(this, nextDue, nextSeq);
+            }
         }
 
         /// <summary>
@@ -150,34 +287,14 @@
         /// <exception cref="ArgumentNullException">newAction is null.</exception>
         public void Start(TimeSpan newInterval, Action newAction)
         {
-            schedulerLock.EnterWriteLock();
-            try
+            if (newAction is null)
+                throw new ArgumentNullException(nameof(newAction), "Action cannot be null.");
+
+            Start(newInterval, () =>
             {
-                if (newInterval <= TimeSpan.Zero)
-                    newInterval = TimeSpan.Zero;
-
-                interval = newInterval;
-
-                if (newAction is null)
-                    throw new ArgumentNullException(nameof(newAction), "Action cannot be null.");
-
-                task = () =>
-                {
-                    newAction();
-                    return true; // Return true to indicate success
-                };
-
-                // Reset Elapsed
-                elapsed = TimeSpan.Zero;
-                startTimeStamp = DateTime.Now;
-
-                // Reset scheduled action time
-                scheduledActionTime = DateTime.MaxValue;
-            }
-            finally
-            {
-                schedulerLock.ExitWriteLock();
-            }
+                newAction();
+                return true;
+            });
         }
 
         /// <summary>
@@ -188,26 +305,35 @@
         /// <exception cref="ArgumentNullException">newAction is null.</exception>
         public void Start(TimeSpan newInterval, Func<bool> newAction)
         {
-            schedulerLock.EnterWriteLock();
-            try
+            if (newAction is null)
+                throw new ArgumentNullException(nameof(newAction), "Action cannot be null.");
+
+            bool wasInHeap;
+            long removeSeq = 0;
+
+            lock (stateLock)
             {
-                if (newInterval <= TimeSpan.Zero)
-                    newInterval = TimeSpan.Zero;
+                interval = newInterval <= TimeSpan.Zero ? TimeSpan.Zero : newInterval;
+                intervalTicks = GlobalScheduleEngine.TimeSpanToStopwatchTicks(interval);
+                task = newAction;
 
-                // Set new interval and action
-                interval = newInterval;
-                task = newAction ?? throw new ArgumentNullException(nameof(newAction), "Action cannot be null.");
+                elapsedTicks = 0;
+                startTimestamp = GlobalScheduleEngine.GetTimestamp();
+                stopped = false;
+                PublishTimingSnapshotLocked();
 
-                // Reset Elapsed
-                elapsed = TimeSpan.Zero;
-                startTimeStamp = DateTime.Now;
+                scheduledDueTimestamp = long.MaxValue;
+                invokeGeneration++;
+                startGeneration++;
 
-                // Reset scheduled action time
-                scheduledActionTime = DateTime.MaxValue;
+                wasInHeap = armedHeapDue != long.MaxValue;
+                armedHeapDue = long.MaxValue;
+                removeSeq = IncrementScheduleSequenceLocked();
             }
-            finally
+
+            if (wasInHeap)
             {
-                schedulerLock.ExitWriteLock();
+                GlobalScheduleEngine.Instance.RemoveIfSequence(this, removeSeq);
             }
         }
 
@@ -218,38 +344,71 @@
         /// <param name="delayType">What to do if there's already a scheduled action.</param>
         public void Invoke(float delay = -1f, DelayType delayType = DelayType.Override)
         {
-            schedulerLock.EnterWriteLock();
+            bool shouldSchedule = false;
+            long nextFireTimestamp = long.MaxValue;
+            long expectedSeq = 0;
 
-            try
+            lock (stateLock)
             {
-                // If there's not scheduled time, then set it to the current time plus delay
-                if (scheduledActionTime == DateTime.MaxValue)
-                {
-                    scheduledActionTime = DateTime.Now.AddSeconds(delay);
+                if (destructed || stopped)
                     return;
+
+                long nowTs = GlobalScheduleEngine.GetTimestamp();
+                long candidateTs = delay <= 0f
+                    ? nowTs
+                    : nowTs + GlobalScheduleEngine.SecondsToStopwatchTicks(delay);
+
+                if (scheduledDueTimestamp == long.MaxValue)
+                {
+                    scheduledDueTimestamp = candidateTs;
+                    invokeGeneration++;
+                }
+                else
+                {
+                    switch (delayType)
+                    {
+                        case DelayType.KeepFastest:
+                            if (candidateTs < scheduledDueTimestamp)
+                            {
+                                scheduledDueTimestamp = candidateTs;
+                                invokeGeneration++;
+                            }
+
+                            break;
+                        case DelayType.KeepSlowest:
+                            if (candidateTs > scheduledDueTimestamp)
+                            {
+                                scheduledDueTimestamp = candidateTs;
+                                invokeGeneration++;
+                            }
+
+                            break;
+                        case DelayType.Override:
+                            scheduledDueTimestamp = candidateTs;
+                            invokeGeneration++;
+                            break;
+                        default:
+                            throw new ArgumentOutOfRangeException(nameof(delayType), delayType, null);
+                    }
                 }
 
-                // If there is a scheduled time, set based on the DelayType passed in
-                switch (delayType)
+                // Lazy-reschedule optimization: only touch GlobalScheduleEngine heap when not yet armed
+                // or when the new fire time is strictly earlier than what is already armed in the heap.
+                if (!paused && !isExecuting)
                 {
-                    case DelayType.KeepFastest:
-                        if (scheduledActionTime > DateTime.Now.AddSeconds(delay))
-                            scheduledActionTime = DateTime.Now.AddSeconds(delay);
-                        break;
-                    case DelayType.KeepSlowest:
-                        if (scheduledActionTime < DateTime.Now.AddSeconds(delay))
-                            scheduledActionTime = DateTime.Now.AddSeconds(delay);
-                        break;
-                    case DelayType.Override:
-                        scheduledActionTime = DateTime.Now.AddSeconds(delay);
-                        break;
-                    default:
-                        throw new ArgumentOutOfRangeException(nameof(delayType), delayType, null);
+                    nextFireTimestamp = ComputeNextFireTimestampLocked(nowTs);
+                    if (nextFireTimestamp < armedHeapDue)
+                    {
+                        armedHeapDue = nextFireTimestamp;
+                        expectedSeq = IncrementScheduleSequenceLocked();
+                        shouldSchedule = true;
+                    }
                 }
             }
-            finally
+
+            if (shouldSchedule)
             {
-                schedulerLock.ExitWriteLock();
+                GlobalScheduleEngine.Instance.ScheduleOrUpdateIfSequence(this, nextFireTimestamp, expectedSeq);
             }
         }
 
@@ -258,137 +417,189 @@
         /// </summary>
         public void Stop()
         {
-            schedulerLock.EnterWriteLock();
-            try
-            {
-                // Reset the action and interval
-                task = () => true; // Default empty action
-                interval = TimeSpan.FromSeconds(0);
-                scheduledActionTime = DateTime.MaxValue; // Reset scheduled action time
+            bool wasInHeap;
+            long removeSeq;
 
-                // Reset Elapsed
-                elapsed = TimeSpan.Zero;
-                startTimeStamp = DateTime.Now;
-            }
-            finally
+            lock (stateLock)
             {
-                schedulerLock.ExitWriteLock();
+                task = EmptyTask;
+                interval = TimeSpan.Zero;
+                intervalTicks = 0;
+                scheduledDueTimestamp = long.MaxValue;
+                invokeGeneration++;
+                startGeneration++;
+
+                elapsedTicks = 0;
+                startTimestamp = GlobalScheduleEngine.GetTimestamp();
+                stopped = true;
+                PublishTimingSnapshotLocked();
+
+                wasInHeap = armedHeapDue != long.MaxValue;
+                armedHeapDue = long.MaxValue;
+                removeSeq = IncrementScheduleSequenceLocked();
+            }
+
+            if (wasInHeap)
+            {
+                GlobalScheduleEngine.Instance.RemoveIfSequence(this, removeSeq);
             }
         }
 
         public void Pause()
         {
-            schedulerLock.EnterWriteLock();
-            try
+            bool wasInHeap = false;
+            long removeSeq = 0;
+
+            lock (stateLock)
             {
                 if (paused)
                     return;
 
-                CalculateElapsedTime(); // Add time to the timer before pausing
-
+                long now = GlobalScheduleEngine.GetTimestamp();
+                elapsedTicks = GetCurrentElapsedTicksLocked(now);
+                startTimestamp = now;
                 paused = true;
+                PublishTimingSnapshotLocked();
+
+                wasInHeap = armedHeapDue != long.MaxValue;
+                if (wasInHeap)
+                {
+                    armedHeapDue = long.MaxValue;
+                    removeSeq = IncrementScheduleSequenceLocked();
+                }
             }
-            finally
+
+            if (wasInHeap)
             {
-                schedulerLock.ExitWriteLock();
+                GlobalScheduleEngine.Instance.RemoveIfSequence(this, removeSeq);
             }
         }
 
         public void Resume()
         {
-            schedulerLock.EnterWriteLock();
-            try
+            bool shouldSchedule = false;
+            long nextFireTimestamp = long.MaxValue;
+            long expectedSeq = 0;
+
+            lock (stateLock)
             {
                 if (!paused)
                     return;
 
+                long now = GlobalScheduleEngine.GetTimestamp();
                 paused = false;
-                startTimeStamp = DateTime.Now; // Reset time stamp
+                startTimestamp = now;
+                PublishTimingSnapshotLocked();
+
+                if (!destructed && !stopped && !isExecuting && scheduledDueTimestamp != long.MaxValue)
+                {
+                    nextFireTimestamp = ComputeNextFireTimestampLocked(now);
+                    if (nextFireTimestamp < armedHeapDue)
+                    {
+                        armedHeapDue = nextFireTimestamp;
+                        expectedSeq = IncrementScheduleSequenceLocked();
+                        shouldSchedule = true;
+                    }
+                }
             }
-            finally
+
+            if (shouldSchedule)
             {
-                schedulerLock.ExitWriteLock();
+                GlobalScheduleEngine.Instance.ScheduleOrUpdateIfSequence(this, nextFireTimestamp, expectedSeq);
             }
         }
 
         /// <summary>
-        /// Invoke the action and reset the timer and scheduled action time.
+        /// Lock-free combined main-thread tick probe using a caller-supplied timestamp so hundreds
+        /// of PlayerDisplays share a single Stopwatch read and acquire zero locks per frame.
         /// </summary>
-        private void InvokeAction()
+        /// <param name="nowTimestamp">Current Stopwatch timestamp.</param>
+        /// <param name="periodicThresholdTicks">Stopwatch ticks threshold for periodic refresh.</param>
+        /// <param name="needsPeriodicRefresh">True if elapsed exceeds periodic threshold.</param>
+        /// <param name="isReady">True if elapsed meets or exceeds MinInterval.</param>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal void CheckTickState(long nowTimestamp, long periodicThresholdTicks, out bool needsPeriodicRefresh, out bool isReady)
         {
-            try
-            {
-                // start action
-                if (task.Invoke() || !InvokeUntilSuccess)
-                {
-                    // Reset Timer
-                    schedulerLock.EnterWriteLock();
-                    try
-                    {
-                        // Reset Elapsed
-                        elapsed = TimeSpan.Zero;
-                        startTimeStamp = DateTime.Now;
+            long elapsed = GetCurrentElapsedTicksLockFree(nowTimestamp, out long currentIntervalTicks);
+            needsPeriodicRefresh = elapsed > periodicThresholdTicks;
+            isReady = elapsed >= currentIntervalTicks;
+        }
 
-                        // Reset timer
-                        scheduledActionTime = DateTime.MaxValue;
-                    }
-                    finally
-                    {
-                        schedulerLock.ExitWriteLock();
-                    }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private long IncrementScheduleSequenceLocked()
+        {
+            long next = scheduleSequence + 1;
+            Volatile.Write(ref scheduleSequence, next);
+            return next;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void PublishTimingSnapshotLocked()
+        {
+            int seq = timingSeq;
+            Volatile.Write(ref timingSeq, seq + 1);
+            Interlocked.MemoryBarrier();
+
+            timingFrozen = paused || stopped;
+            timingElapsed = elapsedTicks;
+            timingStart = startTimestamp;
+            timingInterval = intervalTicks;
+
+            Volatile.Write(ref timingSeq, seq + 2);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private long GetCurrentElapsedTicksLockFree(long now, out long outIntervalTicks)
+        {
+            for (int attempt = 0; attempt < 4; attempt++)
+            {
+                int seq1 = Volatile.Read(ref timingSeq);
+                if ((seq1 & 1) != 0)
+                {
+                    Thread.SpinWait(1);
+                    continue;
+                }
+
+                bool frozen = timingFrozen;
+                long baseElapsed = timingElapsed;
+                long start = timingStart;
+                long intervalSnapshot = timingInterval;
+
+                Interlocked.MemoryBarrier();
+                int seq2 = Volatile.Read(ref timingSeq);
+                if (seq1 == seq2)
+                {
+                    outIntervalTicks = intervalSnapshot;
+                    if (frozen)
+                        return baseElapsed;
+
+                    long delta = now - start;
+                    return delta > 0 ? baseElapsed + delta : baseElapsed;
                 }
             }
-            catch (Exception ex)
+
+            lock (stateLock)
             {
-                Logger.Instance.Error(ex);
-
-                if (!InvokeUntilSuccess)
-                {
-                    // Reset Timer
-                    schedulerLock.EnterWriteLock();
-                    try
-                    {
-                        // Reset Elapsed
-                        elapsed = TimeSpan.Zero;
-                        startTimeStamp = DateTime.Now;
-
-                        // Reset timer
-                        scheduledActionTime = DateTime.MaxValue;
-                    }
-                    finally
-                    {
-                        schedulerLock.ExitWriteLock();
-                    }
-                }
+                outIntervalTicks = intervalTicks;
+                return GetCurrentElapsedTicksLocked(now);
             }
         }
 
-        private void CalculateElapsedTime()
+        private long GetCurrentElapsedTicksLocked(long now)
         {
-            // If the scheduled action time is in the future, skip
-            if (startTimeStamp > DateTime.Now)
-                return;
+            if (paused || stopped)
+                return elapsedTicks;
 
-            elapsed += DateTime.Now - startTimeStamp; // Calculate elapsed time
-            startTimeStamp = DateTime.Now; // Reset time stamp
+            long delta = now - startTimestamp;
+            return delta > 0 ? elapsedTicks + delta : elapsedTicks;
         }
 
-        private Task PeriodicRunnerMethod()
+        private long ComputeNextFireTimestampLocked(long now)
         {
-            // Check if the action should be executed, if not, continue, else, break the loop
-            try
-            {
-                if (!IsReadyForNextAction || ScheduledActionTime == DateTime.MaxValue || ScheduledActionTime > DateTime.Now || IsPaused)
-                    return Task.CompletedTask;
-            }
-            catch (Exception ex)
-            {
-                Logger.Instance.Error(ex);
-            }
-
-            InvokeAction();
-
-            return Task.CompletedTask;
+            long curElapsed = GetCurrentElapsedTicksLocked(now);
+            long remainingInterval = intervalTicks - curElapsed;
+            long readyTimestamp = remainingInterval > 0 ? now + remainingInterval : now;
+            return scheduledDueTimestamp > readyTimestamp ? scheduledDueTimestamp : readyTimestamp;
         }
     }
 }

@@ -2,17 +2,15 @@ namespace HintServiceMeow.Core.Extension
 {
     using System;
     using System.Runtime.CompilerServices;
-    using System.Threading;
-    using System.Threading.Tasks;
     using HintServiceMeow.Core.Models.Hints;
+    using HintServiceMeow.Core.Utilities;
 
     /// <summary>
     /// Provides extension methods for <see cref="AbstractHint"/> to schedule timed visibility changes.
     /// </summary>
     public static class HintExtension
     {
-        private static readonly object DictLock = new object();
-        private static readonly ConditionalWeakTable<AbstractHint, CancellationTokenSource> HideTimers = new();
+        private static readonly ConditionalWeakTable<AbstractHint, HideTimerEntry> HideTimers = new();
 
         /// <summary>
         /// Set Hint.Hide to true after a delay. If a hiding task is in progress, it will be reset.
@@ -21,42 +19,30 @@ namespace HintServiceMeow.Core.Extension
         /// <param name="delay">How much time in seconds to wait until hiding the hint.</param>
         public static void HideAfter(this AbstractHint hint, float delay)
         {
-            lock (DictLock)
-            {
-                if (HideTimers.TryGetValue(hint, out CancellationTokenSource oldCts))
-                {
-                    oldCts.Cancel();
-                    oldCts.Dispose();
-                    HideTimers.Remove(hint);
-                }
+            if (hint is null)
+                throw new ArgumentNullException(nameof(hint));
 
-                var cts = new CancellationTokenSource();
-                HideTimers.Add(hint, cts);
-                _ = HideAfterAsync(hint, delay, cts.Token);
-            }
+            HideTimerEntry entry = HideTimers.GetValue(hint, static h => new HideTimerEntry(h));
+            long dueTimestamp = delay <= 0f
+                ? GlobalScheduleEngine.GetTimestamp()
+                : GlobalScheduleEngine.GetTimestamp() + GlobalScheduleEngine.SecondsToStopwatchTicks(delay);
+
+            GlobalScheduleEngine.Instance.ScheduleOrUpdate(entry, dueTimestamp);
         }
 
-        private static async Task HideAfterAsync(AbstractHint hint, float delay, CancellationToken token)
+        private sealed class HideTimerEntry(AbstractHint hint) : GlobalScheduleEngine.IScheduledEntry
         {
-            try
+            private readonly WeakReference<AbstractHint> hintRef = new(hint);
+
+            public int HeapIndex { get; set; } = -1;
+
+            public long DueTimestamp { get; set; }
+
+            public void ExecuteScheduled()
             {
-                await Task.Delay(TimeSpan.FromSeconds(delay), token);
-                hint.Hide = true;
-            }
-            catch (OperationCanceledException)
-            {
-                // Task was cancelled, do nothing
-            }
-            finally
-            {
-                lock (DictLock)
+                if (hintRef.TryGetTarget(out AbstractHint? target))
                 {
-                    if (HideTimers.TryGetValue(hint, out var current)
-                        && current.Token == token)
-                    {
-                        current.Dispose();
-                        HideTimers.Remove(hint);
-                    }
+                    target.Hide = true;
                 }
             }
         }

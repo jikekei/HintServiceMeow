@@ -1,6 +1,8 @@
 namespace HintServiceMeow.Core.Models.HintContent
 {
     using System;
+    using System.Runtime.CompilerServices;
+    using System.Threading;
     using HintServiceMeow.Core.Models.Arguments;
     using HintServiceMeow.Core.Utilities.Tools;
 
@@ -42,11 +44,11 @@ namespace HintServiceMeow.Core.Models.HintContent
         /// </summary>
         public TextUpdateHandler? AutoText
         {
-            get => autoText;
+            get => Volatile.Read(ref autoText);
             set
             {
-                autoText = value;
-                nextUpdateTime = DateTime.MinValue;// Reset Update Time
+                Volatile.Write(ref autoText, value);
+                nextUpdateTime = DateTime.MinValue; // Reset Update Time
             }
         }
 
@@ -54,7 +56,7 @@ namespace HintServiceMeow.Core.Models.HintContent
         /// Returns the most recently generated text for this content.
         /// </summary>
         /// <returns>The last generated text string, or <see langword="null"/> if no update has occurred yet.</returns>
-        public override string? GetText() => text;
+        public override string? GetText() => Volatile.Read(ref text);
 
         /// <summary>
         /// Invokes the <see cref="AutoText"/> callback if the scheduled update interval has elapsed,
@@ -63,7 +65,8 @@ namespace HintServiceMeow.Core.Models.HintContent
         /// <param name="ev">The arguments supplying context for the update.</param>
         public override void TryUpdate(ContentUpdateArg ev)
         {
-            if (nextUpdateTime > DateTime.Now)
+            DateTime now = DateTime.Now;
+            if (nextUpdateTime > now)
                 return;
 
             AutoContentUpdateArg autoContentUpdateArg = new(ev.Hint, ev.PlayerDisplay, defaultUpdateInterval);
@@ -71,7 +74,8 @@ namespace HintServiceMeow.Core.Models.HintContent
 
             try
             {
-                newText = autoText?.Invoke(autoContentUpdateArg);
+                TextUpdateHandler? handler = Volatile.Read(ref autoText);
+                newText = handler?.Invoke(autoContentUpdateArg);
             }
             catch (Exception ex)
             {
@@ -79,14 +83,17 @@ namespace HintServiceMeow.Core.Models.HintContent
                 Logger.Instance.Error(ex);
             }
 
-            if (text != newText)
+            if (!string.Equals(Volatile.Read(ref text), newText, StringComparison.Ordinal))
             {
-                text = newText;
+                Volatile.Write(ref text, newText);
                 OnUpdated();
             }
 
             nextUpdateTime = DateTime.Now.Add(autoContentUpdateArg.NextUpdateDelay);
             defaultUpdateInterval = autoContentUpdateArg.DefaultUpdateDelay;
         }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal bool IsDueNow() => nextUpdateTime <= DateTime.Now;
     }
 }

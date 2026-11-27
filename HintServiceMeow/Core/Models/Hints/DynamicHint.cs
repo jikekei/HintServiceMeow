@@ -1,5 +1,6 @@
 namespace HintServiceMeow.Core.Models.Hints
 {
+    using System.Threading;
     using HintServiceMeow.Core.Enum;
 
     /// <summary>
@@ -8,22 +9,22 @@ namespace HintServiceMeow.Core.Models.Hints
     /// </summary>
     public class DynamicHint : AbstractHint
     {
-        private float topBoundary = 0;
-        private float bottomBoundary = 1000;
+        private float topBoundary = 0f;
+        private float bottomBoundary = 1000f;
 
-        private float leftBoundary = -1200;
-        private float rightBoundary = 1200;
+        private float leftBoundary = -1200f;
+        private float rightBoundary = 1200f;
 
-        private float targetY = 700;
-        private float targetX = 0;
+        private float targetY = 700f;
+        private float targetX = 0f;
 
-        private float topMargin = 5;
-        private float bottomMargin = 5;
-        private float leftMargin = 100;
-        private float rightMargin = 100;
+        private float topMargin = 5f;
+        private float bottomMargin = 5f;
+        private float leftMargin = 100f;
+        private float rightMargin = 100f;
 
-        private HintPriority priority = HintPriority.Medium;
-        private DynamicHintStrategy strategy = DynamicHintStrategy.Hide;
+        private int priority = (int)HintPriority.Medium;
+        private int strategy = (int)DynamicHintStrategy.Hide;
 
         #region Constructors
 
@@ -41,30 +42,22 @@ namespace HintServiceMeow.Core.Models.Hints
         public DynamicHint(DynamicHint hint)
             : base(hint)
         {
-            Lock.EnterWriteLock();
-            try
-            {
-                topBoundary = hint.topBoundary;
-                bottomBoundary = hint.bottomBoundary;
+            topBoundary = Volatile.Read(ref hint.topBoundary);
+            bottomBoundary = Volatile.Read(ref hint.bottomBoundary);
 
-                leftBoundary = hint.leftBoundary;
-                rightBoundary = hint.rightBoundary;
+            leftBoundary = Volatile.Read(ref hint.leftBoundary);
+            rightBoundary = Volatile.Read(ref hint.rightBoundary);
 
-                targetY = hint.targetY;
-                targetX = hint.targetX;
+            targetY = Volatile.Read(ref hint.targetY);
+            targetX = Volatile.Read(ref hint.targetX);
 
-                topMargin = hint.topMargin;
-                bottomMargin = hint.bottomMargin;
-                leftMargin = hint.leftMargin;
-                rightMargin = hint.rightMargin;
+            topMargin = Volatile.Read(ref hint.topMargin);
+            bottomMargin = Volatile.Read(ref hint.bottomMargin);
+            leftMargin = Volatile.Read(ref hint.leftMargin);
+            rightMargin = Volatile.Read(ref hint.rightMargin);
 
-                priority = hint.priority;
-                strategy = hint.strategy;
-            }
-            finally
-            {
-                Lock.ExitWriteLock();
-            }
+            priority = Volatile.Read(ref hint.priority);
+            strategy = Volatile.Read(ref hint.strategy);
         }
 
         #endregion
@@ -74,33 +67,13 @@ namespace HintServiceMeow.Core.Models.Hints
         /// </summary>
         public float TopBoundary
         {
-            get
-            {
-                Lock.EnterReadLock();
-                try
-                {
-                    return topBoundary;
-                }
-                finally
-                {
-                    Lock.ExitReadLock();
-                }
-            }
+            get => Volatile.Read(ref topBoundary);
 
             set
             {
-                Lock.EnterWriteLock();
-                try
-                {
-                    if (topBoundary.Equals(value))
-                        return;
-
-                    topBoundary = value;
-                }
-                finally
-                {
-                    Lock.ExitWriteLock();
-                }
+                float prev = Interlocked.Exchange(ref topBoundary, value);
+                if (prev.Equals(value))
+                    return;
 
                 OnHintUpdated(nameof(TopBoundary));
             }
@@ -111,33 +84,13 @@ namespace HintServiceMeow.Core.Models.Hints
         /// </summary>
         public float BottomBoundary
         {
-            get
-            {
-                Lock.EnterReadLock();
-                try
-                {
-                    return bottomBoundary;
-                }
-                finally
-                {
-                    Lock.ExitReadLock();
-                }
-            }
+            get => Volatile.Read(ref bottomBoundary);
 
             set
             {
-                Lock.EnterWriteLock();
-                try
-                {
-                    if (bottomBoundary.Equals(value))
-                        return;
-
-                    bottomBoundary = value;
-                }
-                finally
-                {
-                    Lock.ExitWriteLock();
-                }
+                float prev = Interlocked.Exchange(ref bottomBoundary, value);
+                if (prev.Equals(value))
+                    return;
 
                 OnHintUpdated(nameof(BottomBoundary));
             }
@@ -148,33 +101,13 @@ namespace HintServiceMeow.Core.Models.Hints
         /// </summary>
         public float LeftBoundary
         {
-            get
-            {
-                Lock.EnterReadLock();
-                try
-                {
-                    return leftBoundary;
-                }
-                finally
-                {
-                    Lock.ExitReadLock();
-                }
-            }
+            get => Volatile.Read(ref leftBoundary);
 
             set
             {
-                Lock.EnterWriteLock();
-                try
-                {
-                    if (leftBoundary.Equals(value))
-                        return;
-
-                    leftBoundary = value;
-                }
-                finally
-                {
-                    Lock.ExitWriteLock();
-                }
+                float prev = Interlocked.Exchange(ref leftBoundary, value);
+                if (prev.Equals(value))
+                    return;
 
                 OnHintUpdated(nameof(LeftBoundary));
             }
@@ -185,33 +118,13 @@ namespace HintServiceMeow.Core.Models.Hints
         /// </summary>
         public float RightBoundary
         {
-            get
-            {
-                Lock.EnterReadLock();
-                try
-                {
-                    return rightBoundary;
-                }
-                finally
-                {
-                    Lock.ExitReadLock();
-                }
-            }
+            get => Volatile.Read(ref rightBoundary);
 
             set
             {
-                Lock.EnterWriteLock();
-                try
-                {
-                    if (rightBoundary.Equals(value))
-                        return;
-
-                    rightBoundary = value;
-                }
-                finally
-                {
-                    Lock.ExitWriteLock();
-                }
+                float prev = Interlocked.Exchange(ref rightBoundary, value);
+                if (prev.Equals(value))
+                    return;
 
                 OnHintUpdated(nameof(RightBoundary));
             }
@@ -222,33 +135,13 @@ namespace HintServiceMeow.Core.Models.Hints
         /// </summary>
         public float TargetY
         {
-            get
-            {
-                Lock.EnterReadLock();
-                try
-                {
-                    return targetY;
-                }
-                finally
-                {
-                    Lock.ExitReadLock();
-                }
-            }
+            get => Volatile.Read(ref targetY);
 
             set
             {
-                Lock.EnterWriteLock();
-                try
-                {
-                    if (targetY.Equals(value))
-                        return;
-
-                    targetY = value;
-                }
-                finally
-                {
-                    Lock.ExitWriteLock();
-                }
+                float prev = Interlocked.Exchange(ref targetY, value);
+                if (prev.Equals(value))
+                    return;
 
                 OnHintUpdated(nameof(TargetY));
             }
@@ -259,33 +152,13 @@ namespace HintServiceMeow.Core.Models.Hints
         /// </summary>
         public float TargetX
         {
-            get
-            {
-                Lock.EnterReadLock();
-                try
-                {
-                    return targetX;
-                }
-                finally
-                {
-                    Lock.ExitReadLock();
-                }
-            }
+            get => Volatile.Read(ref targetX);
 
             set
             {
-                Lock.EnterWriteLock();
-                try
-                {
-                    if (targetX.Equals(value))
-                        return;
-
-                    targetX = value;
-                }
-                finally
-                {
-                    Lock.ExitWriteLock();
-                }
+                float prev = Interlocked.Exchange(ref targetX, value);
+                if (prev.Equals(value))
+                    return;
 
                 OnHintUpdated(nameof(TargetX));
             }
@@ -296,33 +169,13 @@ namespace HintServiceMeow.Core.Models.Hints
         /// </summary>
         public float TopMargin
         {
-            get
-            {
-                Lock.EnterReadLock();
-                try
-                {
-                    return topMargin;
-                }
-                finally
-                {
-                    Lock.ExitReadLock();
-                }
-            }
+            get => Volatile.Read(ref topMargin);
 
             set
             {
-                Lock.EnterWriteLock();
-                try
-                {
-                    if (topMargin.Equals(value))
-                        return;
-
-                    topMargin = value;
-                }
-                finally
-                {
-                    Lock.ExitWriteLock();
-                }
+                float prev = Interlocked.Exchange(ref topMargin, value);
+                if (prev.Equals(value))
+                    return;
 
                 OnHintUpdated(nameof(TopMargin));
             }
@@ -333,33 +186,13 @@ namespace HintServiceMeow.Core.Models.Hints
         /// </summary>
         public float BottomMargin
         {
-            get
-            {
-                Lock.EnterReadLock();
-                try
-                {
-                    return bottomMargin;
-                }
-                finally
-                {
-                    Lock.ExitReadLock();
-                }
-            }
+            get => Volatile.Read(ref bottomMargin);
 
             set
             {
-                Lock.EnterWriteLock();
-                try
-                {
-                    if (bottomMargin.Equals(value))
-                        return;
-
-                    bottomMargin = value;
-                }
-                finally
-                {
-                    Lock.ExitWriteLock();
-                }
+                float prev = Interlocked.Exchange(ref bottomMargin, value);
+                if (prev.Equals(value))
+                    return;
 
                 OnHintUpdated(nameof(BottomMargin));
             }
@@ -370,33 +203,13 @@ namespace HintServiceMeow.Core.Models.Hints
         /// </summary>
         public float LeftMargin
         {
-            get
-            {
-                Lock.EnterReadLock();
-                try
-                {
-                    return leftMargin;
-                }
-                finally
-                {
-                    Lock.ExitReadLock();
-                }
-            }
+            get => Volatile.Read(ref leftMargin);
 
             set
             {
-                Lock.EnterWriteLock();
-                try
-                {
-                    if (leftMargin.Equals(value))
-                        return;
-
-                    leftMargin = value;
-                }
-                finally
-                {
-                    Lock.ExitWriteLock();
-                }
+                float prev = Interlocked.Exchange(ref leftMargin, value);
+                if (prev.Equals(value))
+                    return;
 
                 OnHintUpdated(nameof(LeftMargin));
             }
@@ -407,33 +220,13 @@ namespace HintServiceMeow.Core.Models.Hints
         /// </summary>
         public float RightMargin
         {
-            get
-            {
-                Lock.EnterReadLock();
-                try
-                {
-                    return rightMargin;
-                }
-                finally
-                {
-                    Lock.ExitReadLock();
-                }
-            }
+            get => Volatile.Read(ref rightMargin);
 
             set
             {
-                Lock.EnterWriteLock();
-                try
-                {
-                    if (rightMargin.Equals(value))
-                        return;
-
-                    rightMargin = value;
-                }
-                finally
-                {
-                    Lock.ExitWriteLock();
-                }
+                float prev = Interlocked.Exchange(ref rightMargin, value);
+                if (prev.Equals(value))
+                    return;
 
                 OnHintUpdated(nameof(RightMargin));
             }
@@ -444,33 +237,13 @@ namespace HintServiceMeow.Core.Models.Hints
         /// </summary>
         public HintPriority Priority
         {
-            get
-            {
-                Lock.EnterReadLock();
-                try
-                {
-                    return priority;
-                }
-                finally
-                {
-                    Lock.ExitReadLock();
-                }
-            }
+            get => (HintPriority)Volatile.Read(ref priority);
 
             set
             {
-                Lock.EnterWriteLock();
-                try
-                {
-                    if (priority == value)
-                        return;
-
-                    priority = value;
-                }
-                finally
-                {
-                    Lock.ExitWriteLock();
-                }
+                int newVal = (int)value;
+                if (Interlocked.Exchange(ref priority, newVal) == newVal)
+                    return;
 
                 OnHintUpdated(nameof(Priority));
             }
@@ -481,33 +254,13 @@ namespace HintServiceMeow.Core.Models.Hints
         /// </summary>
         public DynamicHintStrategy Strategy
         {
-            get
-            {
-                Lock.EnterReadLock();
-                try
-                {
-                    return strategy;
-                }
-                finally
-                {
-                    Lock.ExitReadLock();
-                }
-            }
+            get => (DynamicHintStrategy)Volatile.Read(ref strategy);
 
             set
             {
-                Lock.EnterWriteLock();
-                try
-                {
-                    if (strategy == value)
-                        return;
-
-                    strategy = value;
-                }
-                finally
-                {
-                    Lock.ExitWriteLock();
-                }
+                int newVal = (int)value;
+                if (Interlocked.Exchange(ref strategy, newVal) == newVal)
+                    return;
 
                 OnHintUpdated(nameof(Strategy));
             }

@@ -2,7 +2,6 @@
 {
     using System;
     using System.Collections.Generic;
-    using System.Linq;
     using HintServiceMeow.Core.Enum;
 
     internal readonly struct LineInfo
@@ -18,16 +17,41 @@
 
             RawText = rawText;
 
-            if (Characters.Count == 0)
+            int count = Characters.Count;
+            if (count == 0)
             {
-                Height = 0;
-                Width = 0;
+                Height = 0f;
+                Width = 0f;
             }
             else
             {
-                Height = HasLineHeight ? LineHeight : Characters.Max(c => c.Height);
-                Width = Characters.Sum(c => c.Width);
+                float maxHeight = float.MinValue;
+                float totalWidth = 0f;
+                for (int i = 0; i < count; i++)
+                {
+                    CharacterInfo c = Characters[i];
+                    totalWidth += c.Width;
+                    if (c.Height > maxHeight)
+                        maxHeight = c.Height;
+                }
+
+                Height = HasLineHeight ? LineHeight : maxHeight;
+                Width = totalWidth;
             }
+        }
+
+        internal LineInfo(IReadOnlyList<CharacterInfo> characters, HintAlignment alignment, float lineHeight, bool hasLineHeight, float pos, string rawText, float width, float height)
+        {
+            Characters = characters ?? throw new ArgumentNullException(nameof(characters), "Characters cannot be null.");
+
+            Alignment = alignment;
+            LineHeight = lineHeight;
+            HasLineHeight = hasLineHeight;
+            Pos = pos;
+
+            RawText = rawText;
+            Width = width;
+            Height = height;
         }
 
         /// <summary>

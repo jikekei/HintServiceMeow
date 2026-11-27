@@ -1,7 +1,6 @@
 namespace HintServiceMeow.UI.Utilities
 {
-    using System.Collections.Generic;
-    using System.Linq;
+    using System.Collections.Concurrent;
     using HintServiceMeow.Core.Utilities;
 
     /// <summary>
@@ -9,8 +8,6 @@ namespace HintServiceMeow.UI.Utilities
     /// </summary>
     public class PlayerUI : Core.Interface.IDestructible
     {
-        private static readonly HashSet<PlayerUI> PlayerUIList = [];
-
         #region Constructor
 
         private PlayerUI(ReferenceHub referenceHub)
@@ -21,10 +18,6 @@ namespace HintServiceMeow.UI.Utilities
 
             // Initialize Components
             CommonHint = new CommonHint(referenceHub);
-
-            // this.Style = new Style(referenceHub);
-            // Add to list
-            PlayerUIList.Add(this);
         }
         #endregion
 
@@ -59,9 +52,10 @@ namespace HintServiceMeow.UI.Utilities
             if (referenceHub is null)
                 throw new System.ArgumentNullException(nameof(referenceHub));
 
-            PlayerUI? ui = PlayerUIList.FirstOrDefault(x => x.ReferenceHub == referenceHub);
+            if (ReferenceHubRegistry.Map.TryGetValue(referenceHub, out PlayerUI? existing))
+                return existing;
 
-            return ui ?? new PlayerUI(referenceHub);
+            return ReferenceHubRegistry.Map.GetOrAdd(referenceHub, static hub => new PlayerUI(hub));
         }
 
         /// <summary>
@@ -104,29 +98,30 @@ namespace HintServiceMeow.UI.Utilities
 
         internal static void Destruct(ReferenceHub referenceHub)
         {
-            // Get player UI
-            PlayerUI? ui = PlayerUIList.FirstOrDefault(x => x.ReferenceHub == referenceHub);
-
-            if (ui == null)
+            if (referenceHub is null)
                 return;
 
-            ((Core.Interface.IDestructible)ui).Destruct();
-
-            // Remove from list
-            PlayerUIList.Remove(ui);
+            if (ReferenceHubRegistry.Map.TryRemove(referenceHub, out PlayerUI? ui))
+            {
+                ((Core.Interface.IDestructible)ui).Destruct();
+            }
         }
 
         internal static void ClearInstance()
         {
-            // Destruct Components
-            foreach (PlayerUI ui in PlayerUIList)
+            foreach (ReferenceHub hub in ReferenceHubRegistry.Map.Keys)
             {
-                ((Core.Interface.IDestructible)ui.CommonHint).Destruct();
+                if (ReferenceHubRegistry.Map.TryRemove(hub, out PlayerUI? ui))
+                {
+                    ((Core.Interface.IDestructible)ui.CommonHint).Destruct();
+                }
             }
-
-            // Clear the list
-            PlayerUIList.Clear();
         }
         #endregion
+
+        private static class ReferenceHubRegistry
+        {
+            public static readonly ConcurrentDictionary<ReferenceHub, PlayerUI> Map = new();
+        }
     }
 }

@@ -13,6 +13,11 @@ namespace HintServiceMeow.Core.Utilities.Tools
         public static ILogger Instance { get; set; } = new Logger();
 
         /// <summary>
+        /// Gets a value indicating whether debug messages should be formatted and emitted.
+        /// </summary>
+        internal static bool IsDebugEnabled => Instance is not Logger || (Plugin.Plugin.Instance?.Config?.Debug ?? false);
+
+        /// <summary>
         /// Logs an informational message to the LabApi console.
         /// </summary>
         /// <param name="message">The message to log.</param>
@@ -36,7 +41,11 @@ namespace HintServiceMeow.Core.Utilities.Tools
         /// <param name="message">The debug message to log.</param>
         public void Debug(object message)
         {
-            LabApi.Features.Console.Logger.Debug(message.ToString(), Plugin.Plugin.Instance.Config.Debug);
+            bool debugEnabled = Plugin.Plugin.Instance?.Config?.Debug ?? false;
+            if (!debugEnabled)
+                return;
+
+            LabApi.Features.Console.Logger.Debug(message.ToString(), true);
         }
     }
 }

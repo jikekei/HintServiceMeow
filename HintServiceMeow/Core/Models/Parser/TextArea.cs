@@ -1,6 +1,8 @@
 ﻿namespace HintServiceMeow.Core.Models.Parser
 {
-    internal class TextArea
+    using System.Runtime.CompilerServices;
+
+    internal struct TextArea
     {
         public float Top { get; set; }
 
@@ -10,7 +12,14 @@
 
         public float Right { get; set; }
 
-        public bool HasIntersection(TextArea area)
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public readonly bool HasIntersection(in TextArea area)
+        {
+            return !(Left >= area.Right || area.Left >= Right || Top >= area.Bottom || area.Top >= Bottom);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public readonly bool HasIntersection(TextArea area)
         {
             return !(Left >= area.Right || area.Left >= Right || Top >= area.Bottom || area.Top >= Bottom);
         }
