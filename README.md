@@ -55,4 +55,4 @@ Your pull requests, bug reports, and suggestions help keep this project running.
 
 - [@Someone](https://github.com/Someone-193) - For adding code style check.
 - [XLittleLeft](https://github.com/XLittleLeft) - For adding LabAPI support.
-- [Firething](https://github.com/Firething) - For adding Portuguese translation.
+- [Firething](https://github.com/Firething) - For adding Portuguese translation..
